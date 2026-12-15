@@ -1,0 +1,211 @@
+name: Always Animate — Rescue Saved Chunks & Render Remaining v4
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Run ID with your 15 saved videos (leave blank to auto-pick latest run)'
+        required: false
+        default: ''
+      local_tabs:
+        description: 'Parallel browser tabs per remaining worker (2 = fast & stable)'
+        required: false
+        default: '2'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  detect-run:
+    name: Locate Saved Videos Run
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+    steps:
+      - name: Find source Run ID
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_ID: ${{ github.event.inputs.source_run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$INPUT_ID" ]; then
+            RUN_ID="$INPUT_ID"
+          else
+            # Auto-pick the most recent non-current run that has chunk-v4-* artifacts
+            RUN_ID=$(gh api "repos/$REPO/actions/runs?per_page=10" --jq ".workflow_runs[] | select(.id != ${{ github.run_id }}) | .id" | while read -r rid; do
+              COUNT=$(gh api "repos/$REPO/actions/runs/$rid/artifacts" --jq '[.artifacts[] | select(.name | startswith("chunk-v4-"))] | length' 2>/dev/null || echo 0)
+              if [ "$COUNT" -gt 0 ]; then
+                echo "$rid"
+                break
+              fi
+            done)
+          fi
+          if [ -z "$RUN_ID" ]; then
+            echo "ERROR: No previous run with chunk-v4-* videos found. Please enter source_run_id."
+            exit 1
+          fi
+          echo "Using saved videos from Run ID: $RUN_ID"
+          echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
+
+  process-chunks:
+    name: Worker ${{ matrix.worker }} / 20
+    needs: detect-run
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Check & save already-rendered video chunk
+        id: rescue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN: ${{ needs.detect-run.outputs.run_id }}
+        run: |
+          echo "rescued=false" >> $GITHUB_OUTPUT
+          mkdir -p render_work
+          W=$(printf "%02d" ${{ matrix.worker }})
+          if gh run download "$SOURCE_RUN" -n "chunk-v4-${{ matrix.worker }}" -D render_work 2>/dev/null; then
+            if [ -f "render_work/chunk_${W}.mp4" ] && [ -s "render_work/chunk_${W}.mp4" ]; then
+              echo "SAVED existing chunk_${W}.mp4 from Run $SOURCE_RUN — skipping render!"
+              ls -lh "render_work/chunk_${W}.mp4"
+              echo "rescued=true" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "chunk-v4-${{ matrix.worker }} missing in Run $SOURCE_RUN — will render now."
+          fi
+
+      - name: Checkout repository
+        if: steps.rescue.outputs.rescued != 'true'
+        uses: actions/checkout@v4
+
+      - name: Ensure FFmpeg is ready
+        if: steps.rescue.outputs.rescued != 'true'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+
+      - name: Unpack v4 zip & patch timeout fix
+        if: steps.rescue.outputs.rescued != 'true'
+        run: |
+          rm -rf render_work
+          mkdir -p render_work
+          ZIP_FOUND=$(find . -maxdepth 3 -name "always_animate_zero_weight_heist_v4.zip" | head -n 1)
+          if [ -z "$ZIP_FOUND" ]; then
+            echo "ERROR: always_animate_zero_weight_heist_v4.zip not found!"
+            exit 1
+          fi
+          unzip -o -q "$ZIP_FOUND" -d render_work
+          if [ ! -f "render_work/render_worker.mjs" ]; then
+            NESTED=$(find render_work -maxdepth 2 -name "render_worker.mjs" -printf '%h\n' | head -n 1)
+            [ -n "$NESTED" ] && cp -rf "$NESTED"/* render_work/
+          fi
+          # Auto-patch screenshot timeout (30s -> 180s + animations disabled) even if zip wasn't re-uploaded!
+          node -e '
+            const fs = require("fs");
+            const p = "render_work/render_worker.mjs";
+            let s = fs.readFileSync(p, "utf8");
+            s = s.replace("quality: JPEG_QUALITY }", "quality: JPEG_QUALITY, timeout: 180000, animations: \"disabled\" }");
+            s = s.replace("{ type: \x27png\x27 }", "{ type: \x27png\x27, timeout: 180000, animations: \"disabled\" }");
+            fs.writeFileSync(p, s);
+          '
+
+      - name: Setup Node.js
+        if: steps.rescue.outputs.rescued != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache Playwright Chromium
+        if: steps.rescue.outputs.rescued != 'true'
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-v1-${{ runner.os }}
+
+      - name: Install Playwright & Chromium
+        if: steps.rescue.outputs.rescued != 'true'
+        working-directory: render_work
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install chromium --with-deps
+          else
+            npx playwright install-deps chromium
+          fi
+
+      - name: Render remaining frames (Live Progress)
+        if: steps.rescue.outputs.rescued != 'true'
+        working-directory: render_work
+        env:
+          WORKER_ID: ${{ matrix.worker }}
+          TOTAL_WORKERS: 20
+          FPS: 30
+          DURATION: 121.94
+          LOCAL_TABS: ${{ github.event.inputs.local_tabs || '2' }}
+          IMG_FORMAT: jpeg
+          JPEG_QUALITY: 96
+        run: node render_worker.mjs
+
+      - name: Encode remaining chunk
+        if: steps.rescue.outputs.rescued != 'true'
+        working-directory: render_work
+        run: |
+          W=$(printf "%02d" ${{ matrix.worker }})
+          ffmpeg -y -framerate 30 -pattern_type glob -i "chunk_${W}/frame_*.jpg" \
+            -c:v libx264 -preset fast -crf 15 -pix_fmt yuv420p "chunk_${W}.mp4"
+          ls -lh "chunk_${W}.mp4"
+
+      - name: Upload chunk (rescued or newly rendered)
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-v4-rescued-${{ matrix.worker }}
+          path: render_work/chunk_*.mp4
+
+  stitch-final:
+    name: Stitch Saved + Remaining into Final MP4
+    needs: process-chunks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure FFmpeg is ready
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+
+      - name: Unpack narration.mp3 from v4 zip
+        run: |
+          rm -rf render_work
+          mkdir -p render_work
+          ZIP_FOUND=$(find . -maxdepth 3 -name "always_animate_zero_weight_heist_v4.zip" | head -n 1)
+          unzip -o -j -q "$ZIP_FOUND" "*narration.mp3" -d render_work
+
+      - name: Download all 20 chunks (15 saved + 5 newly rendered)
+        uses: actions/download-artifact@v4
+        with:
+          path: chunks
+          pattern: chunk-v4-rescued-*
+
+      - name: Stitch final 1080p 30fps MP4
+        run: |
+          ls chunks/chunk-v4-rescued-*/chunk_*.mp4 | sort | sed "s/^/file '/;s/$/'/" > concat.txt
+          ffmpeg -y -f concat -safe 0 -i concat.txt -i render_work/narration.mp3 \
+            -c:v copy -c:a aac -b:a 192k -movflags +faststart -shortest \
+            Always_Animate_Zero_Weight_Heist_3D_v4_1080p_30fps.mp4
+          ls -lh Always_Animate_Zero_Weight_Heist_3D_v4_1080p_30fps.mp4
+
+      - name: Upload finished 1080p 30fps MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: Always_Animate_Zero_Weight_Heist_3D_v4_1080p_30fps
+          path: Always_Animate_Zero_Weight_Heist_3D_v4_1080p_30fps.mp4
