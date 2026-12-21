@@ -1,0 +1,742 @@
+name: Render Weird Short v2 (Drive Pull + Three.js WebGL2 PBR - 20 Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_only:
+        description: 'Render fast 18-frame contact sheet preview only (~30s) instead of full 975-frame MP4'
+        type: boolean
+        default: false
+      fps:
+        description: 'Frames per second'
+        type: number
+        default: 30
+      total_frames:
+        description: 'Total frames (32.5s @ 30fps = 975)'
+        type: number
+        default: 975
+
+env:
+  SETS_PROPS_AUDIO_ID: "1xbYzafzFOfTj5QmBeJHJBkrZvxwbH0ek"
+  CHARS_PART00_ID: "1L2KAPom8Ve97QD5dOe_FOt4hvgfE_fer"
+  CHARS_PART01_ID: "1SMYjqY3d-Q5dlGdEczfYxHgjmHGUeXPp"
+  CHARS_PART02_ID: "19Na-Y-Nate8m3DIsiy0qmcoig5_OAz6V"
+  CHARS_PART03_ID: "10TSTgvwNZNCiXZytsGg4iyuy3alIV-Sh"
+  CHARS_PART04_ID: "1k1HjDewXcq7-c7al-_U0Jz2IrxBxYOnT"
+
+jobs:
+  fetch_pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download & reassemble v2 asset bundle from Google Drive
+        run: |
+          set -euo pipefail
+          dl() {
+            local id="$1"
+            local out="$2"
+            echo "Downloading $out ($id)..."
+            curl -fSL --retry 5 --retry-delay 3 \
+              "https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t" \
+              -o "$out"
+            ls -lh "$out"
+          }
+
+          mkdir -p dl
+          dl "$SETS_PROPS_AUDIO_ID" dl/weird_short_v2_sets_props_audio.zip
+          dl "$CHARS_PART00_ID" dl/chars.part00
+          dl "$CHARS_PART01_ID" dl/chars.part01
+          dl "$CHARS_PART02_ID" dl/chars.part02
+          dl "$CHARS_PART03_ID" dl/chars.part03
+          dl "$CHARS_PART04_ID" dl/chars.part04
+
+          cat dl/chars.part00 dl/chars.part01 dl/chars.part02 dl/chars.part03 dl/chars.part04 > dl/weird_short_v2_characters.zip
+          mkdir -p work_pack
+          unzip -qo dl/weird_short_v2_characters.zip -d work_pack
+          unzip -qo dl/weird_short_v2_sets_props_audio.zip -d work_pack
+          ls -lh work_pack/assets/ work_pack/audio/
+
+      - name: Share unpacked v2 bundle with all parallel workers
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-v2-work-pack
+          path: work_pack
+          retention-days: 1
+
+  preview_contact_sheet:
+    if: ${{ inputs.preview_only == true }}
+    needs: fetch_pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download v2 asset bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-v2-work-pack
+          path: work_pack
+
+      - name: Setup Node & Playwright Chromium
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright@1.49.1 three@0.170.0 >/dev/null 2>&1
+          npx playwright install chromium
+
+      - name: Render 18-frame Three.js WebGL2 Preview Contact Sheet
+        run: |
+          cat << 'RENDER_JS' > render_v2_worker.mjs
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import http from 'node:http';
+          import { chromium } from 'playwright';
+
+          const MODE = process.env.MODE || 'range';
+          const START_FRAME = parseInt(process.env.START_FRAME || '1', 10);
+          const END_FRAME = parseInt(process.env.END_FRAME || '975', 10);
+          const TABS = parseInt(process.env.TABS || '4', 10);
+          const WIDTH = parseInt(process.env.WIDTH || '1080', 10);
+          const HEIGHT = parseInt(process.env.HEIGHT || '1920', 10);
+          const OUT_DIR = process.env.OUT_DIR || 'frames';
+          fs.mkdirSync(OUT_DIR, { recursive: true });
+
+          const MIME = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.mjs': 'application/javascript; charset=utf-8',
+            '.glb': 'model/gltf-binary',
+            '.png': 'image/png',
+            '.wav': 'audio/wav',
+          };
+
+          const HTML = `<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><style>
+          html,body{margin:0;padding:0;overflow:hidden;background:#080b12;width:100%;height:100%;}
+          canvas{display:block;width:100%;height:100%;}
+          </style>
+          <script type="importmap">
+          {
+            "imports": {
+              "three": "/node_modules/three/build/three.module.js",
+              "three/addons/": "/node_modules/three/examples/jsm/"
+            }
+          }
+          </script></head><body>
+          <script type="module">
+          import * as THREE from 'three';
+          import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+          import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+          const W = ${WIDTH}, H = ${HEIGHT}, FPS = 30;
+          const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+          renderer.setSize(W, H, false);
+          renderer.setPixelRatio(1);
+          renderer.shadowMap.enabled = true;
+          renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.12;
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
+          document.body.appendChild(renderer.domElement);
+
+          const pmrem = new THREE.PMREMGenerator(renderer);
+          const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+          const scene = new THREE.Scene();
+          scene.environment = envTex;
+          scene.environmentIntensity = 0.65;
+
+          const camera = new THREE.PerspectiveCamera(42, W / H, 0.05, 80);
+
+          // 3-Point Studio Rig with soft shadows (matches Blender look)
+          const hemi = new THREE.HemisphereLight(0xdbe8ff, 0x3b2f28, 0.95);
+          scene.add(hemi);
+
+          const keyLight = new THREE.DirectionalLight(0xfff4e4, 2.35);
+          keyLight.position.set(2.4, 4.2, 3.6);
+          keyLight.castShadow = true;
+          keyLight.shadow.mapSize.set(2048, 2048);
+          keyLight.shadow.camera.near = 0.5;
+          keyLight.shadow.camera.far = 16;
+          keyLight.shadow.camera.left = -3.8;
+          keyLight.shadow.camera.right = 3.8;
+          keyLight.shadow.camera.top = 4.2;
+          keyLight.shadow.camera.bottom = -1.2;
+          keyLight.shadow.bias = -0.0005;
+          scene.add(keyLight);
+
+          const fillLight = new THREE.DirectionalLight(0xa8c8ff, 0.95);
+          fillLight.position.set(-3.2, 2.5, 2.5);
+          scene.add(fillLight);
+
+          const rimLight = new THREE.DirectionalLight(0xffd2a1, 1.35);
+          rimLight.position.set(0.0, 3.4, -3.2);
+          scene.add(rimLight);
+
+          const dramaLight = new THREE.PointLight(0xff2a10, 0.0, 8.0);
+          dramaLight.position.set(0.8, 2.2, -0.2);
+          scene.add(dramaLight);
+
+          const spotLight = new THREE.SpotLight(0xfff1c9, 0.0, 10, Math.PI / 5, 0.45);
+          spotLight.position.set(-0.3, 3.2, 0.8);
+          scene.add(spotLight);
+          scene.add(spotLight.target);
+
+          const loader = new GLTFLoader();
+          const loadGLB = (name) => new Promise((res, rej) => {
+            loader.load('/work_pack/assets/' + name, (gltf) => {
+              gltf.scene.traverse((o) => {
+                if (o.isMesh || o.isSkinnedMesh) {
+                  o.frustumCulled = false;
+                  o.castShadow = true;
+                  o.receiveShadow = true;
+                  if (o.material) {
+                    const mats = Array.isArray(o.material) ? o.material : [o.material];
+                    mats.forEach((m) => { if (m.envMapIntensity !== undefined) m.envMapIntensity = 0.85; });
+                  }
+                }
+              });
+              res(gltf);
+            }, undefined, rej);
+          });
+
+          const ASSETS = {};
+          const NAMES = [
+            'hero_man_rigged_v2.glb', 'bride_woman_rigged_v2.glb', 'uncle_man_rigged_v2.glb',
+            'dog_boss.glb', 'confused_buffalo.glb', 'passing_scooter_bike.glb',
+            'set_0_bedroom.glb', 'set_1_kitchen.glb', 'set_2_street.glb',
+            'set_3_wedding_hall.glb', 'set_4_living_room.glb', 'set_5_courtroom.glb',
+            'bark_invoice.glb', 'microwave_v2.glb', 'toothbrush_v2.glb',
+            'butter_stick.glb', 'soggy_biscuit.glb', 'wet_wrench.glb',
+            'ceiling_fan_v2.glb', 'soup_bowl.glb', 'left_slipper.glb', 'tax_bill_4m.glb'
+          ];
+
+          for (const n of NAMES) {
+            const g = await loadGLB(n);
+            const root = g.scene;
+            root.visible = false;
+            scene.add(root);
+            let mixer = null;
+            const actions = {};
+            if (g.animations && g.animations.length > 0) {
+              mixer = new THREE.AnimationMixer(root);
+              for (const clip of g.animations) {
+                actions[clip.name] = mixer.clipAction(clip);
+              }
+            }
+            const bones = {};
+            root.traverse((o) => {
+              if (o.isBone || o.name.startsWith('PropSocket') || o.name.includes('Hinge') || o.name.includes('FanBlades')) {
+                bones[o.name] = o;
+              }
+            });
+            ASSETS[n] = { root, mixer, actions, bones };
+          }
+
+          const _v = new THREE.Vector3();
+          const _q = new THREE.Quaternion();
+          const _e = new THREE.Euler();
+
+          function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+          function smoothstep(x) { const t = clamp01(x); return t * t * (3 - 2 * t); }
+          function lerp(a, b, t) { return a + (b - a) * t; }
+
+          function playActionAt(assetName, actionName, localFrame) {
+            const a = ASSETS[assetName];
+            if (!a || !a.mixer) return;
+            for (const [k, act] of Object.entries(a.actions)) {
+              if (k === actionName) {
+                act.enabled = true;
+                act.setEffectiveWeight(1.0);
+                act.play();
+              } else {
+                act.stop();
+              }
+            }
+            a.mixer.setTime(Math.max(0, localFrame) / FPS);
+            a.root.updateMatrixWorld(true);
+          }
+
+          function attachToBone(propName, rigName, boneName, off = [0,0,0], scale = 1.0, keepLevel = false, rotOff = [0,0,0]) {
+            const prop = ASSETS[propName].root;
+            const rig = ASSETS[rigName];
+            const bone = rig.bones[boneName];
+            if (!bone) return;
+            rig.root.updateMatrixWorld(true);
+            bone.getWorldPosition(_v);
+            bone.getWorldQuaternion(_q);
+            prop.position.set(_v.x + off[0], _v.y + off[1], _v.z + off[2]);
+            if (keepLevel) {
+              prop.rotation.set(rotOff[0], rotOff[1], rotOff[2]);
+            } else {
+              prop.quaternion.copy(_q);
+              if (rotOff[0] || rotOff[1] || rotOff[2]) {
+                _e.set(rotOff[0], rotOff[1], rotOff[2]);
+                prop.quaternion.multiply(new THREE.Quaternion().setFromEuler(_e));
+              }
+            }
+            prop.scale.setScalar(scale);
+            prop.visible = true;
+          }
+
+          function hideAll() {
+            for (const a of Object.values(ASSETS)) {
+              a.root.visible = false;
+              a.root.position.set(0, 0, 0);
+              a.root.rotation.set(0, 0, 0);
+              a.root.scale.set(1, 1, 1);
+            }
+            dramaLight.intensity = 0.0;
+            spotLight.intensity = 0.0;
+            keyLight.color.setHex(0xfff4e4);
+            keyLight.intensity = 2.35;
+          }
+
+          // Coordinate mapping: Blender (bx, by, bz) -> Three.js (bx, bz, -by)
+          // Humans face +Z toward camera; dog_boss & confused_buffalo rotated PI to face +Z
+          window.renderFrame = (frame) => {
+            hideAll();
+
+            if (frame <= 195) {
+              // S0: BEDROOM - DOG BILLS YOUR DREAMS (1..195)
+              const f = frame - 1;
+              scene.background = new THREE.Color(0x162038);
+              ASSETS['set_0_bedroom.glb'].root.visible = true;
+
+              const hero = ASSETS['hero_man_rigged_v2.glb'].root;
+              hero.visible = true;
+              hero.position.set(-0.55, 0.0, 0.35);
+              playActionAt('hero_man_rigged_v2.glb', 's0_wake_and_shock', f);
+
+              const dog = ASSETS['dog_boss.glb'].root;
+              dog.visible = true;
+              const march = smoothstep(f / 52);
+              const stepBob = f < 55 ? Math.abs(Math.sin(f * 0.42)) * 0.06 : Math.sin(f * 0.14) * 0.015;
+              dog.position.set(lerp(1.85, 0.68, march), stepBob, 0.45);
+              dog.rotation.y = Math.PI - 0.32;
+
+              const inv = ASSETS['bark_invoice.glb'].root;
+              inv.visible = f >= 28;
+              const pop = smoothstep((f - 28) / 20);
+              const pulse = 1.0 + Math.sin(f * 0.22) * 0.04;
+              inv.position.set(lerp(0.65, 0.34, pop), lerp(0.55, 0.96, pop), lerp(0.50, 0.92, pop));
+              inv.rotation.y = -0.15 + Math.sin(f * 0.12) * 0.06;
+              inv.scale.setScalar(1.15 * pop * pulse);
+
+              const camT = smoothstep(f / 195);
+              camera.position.set(lerp(0.08, -0.05, camT), lerp(1.42, 1.32, camT), lerp(4.45, 3.85, camT));
+              camera.lookAt(0.0, 1.05, 0.0);
+
+            } else if (frame <= 345) {
+              // S1: KITCHEN - MICROWAVE TOOTHBRUSH + DOG FINAL FORM (196..345)
+              const f = frame - 196;
+              scene.background = new THREE.Color(0x282624);
+              ASSETS['set_1_kitchen.glb'].root.visible = true;
+
+              const hero = ASSETS['hero_man_rigged_v2.glb'].root;
+              hero.visible = true;
+              hero.position.set(-0.45, 0.0, 0.72);
+              playActionAt('hero_man_rigged_v2.glb', 's1_hide_toothbrush', f);
+
+              const mw = ASSETS['microwave_v2.glb'];
+              mw.root.visible = true;
+              mw.root.position.set(0.55, 0.92, -0.45);
+              const hinge = mw.bones['MicrowaveDoorHinge'];
+              if (hinge) {
+                let doorAng = 0;
+                if (f < 38) doorAng = -1.68 * smoothstep(f / 32);
+                else if (f < 56) doorAng = -1.68;
+                else if (f < 72) doorAng = -1.68 * (1 - smoothstep((f - 56) / 14));
+                hinge.rotation.y = doorAng;
+              }
+
+              const tb = ASSETS['toothbrush_v2.glb'].root;
+              if (f < 42) {
+                attachToBone('toothbrush_v2.glb', 'hero_man_rigged_v2.glb', 'PropSocket_Hand_R', [0, 0, 0], 1.35);
+              } else if (f < 62) {
+                const t = smoothstep((f - 42) / 16);
+                attachToBone('toothbrush_v2.glb', 'hero_man_rigged_v2.glb', 'PropSocket_Hand_R', [0, 0, 0], 1.35);
+                tb.position.lerp(new THREE.Vector3(0.45, 1.06, -0.42), t);
+                tb.rotation.set(0, 0, Math.PI * 0.5 * t);
+              } else {
+                tb.visible = true;
+                tb.position.set(0.45, 1.06, -0.42);
+                tb.rotation.set(0, 0, Math.PI * 0.5);
+                tb.scale.setScalar(1.3);
+              }
+
+              // Dog Boss Final Form rises behind counter at frame 70..150
+              const dog = ASSETS['dog_boss.glb'].root;
+              if (f >= 68) {
+                const rise = smoothstep((f - 68) / 38);
+                dog.visible = true;
+                dog.position.set(0.82, lerp(0.15, 0.92, rise), -0.68);
+                dog.rotation.y = Math.PI - 0.18 + Math.sin(f * 0.25) * 0.08;
+                dog.scale.setScalar(lerp(0.85, 1.62, rise));
+                dramaLight.intensity = 4.5 * rise;
+                keyLight.color.setHex(0xffc098);
+              }
+
+              const shake = f >= 72 && f <= 98 ? (Math.sin(f * 2.7) * 0.03) : 0;
+              camera.position.set(shake, 1.48, lerp(3.95, 3.65, smoothstep(f / 150)));
+              camera.lookAt(0.05, 1.15, -0.25);
+
+            } else if (frame <= 540) {
+              // S2: STREET - BUTTER KNEES + BISCUIT SLAP ON SCOOTER + SIDEWAYS SPRINT (346..540)
+              const f = frame - 346;
+              scene.background = new THREE.Color(0x6296d8);
+              ASSETS['set_2_street.glb'].root.visible = true;
+
+              const hero = ASSETS['hero_man_rigged_v2.glb'].root;
+              hero.visible = true;
+              let hx = -0.55, hz = -0.35, hRotY = 0;
+              if (f >= 112) {
+                const sp = smoothstep((f - 112) / 78);
+                hx = lerp(-0.55, 2.35, sp);
+                hRotY = Math.PI * 0.45 * smoothstep((f - 110) / 14);
+              }
+              hero.position.set(hx, 0.0, hz);
+              hero.rotation.y = hRotY;
+              playActionAt('hero_man_rigged_v2.glb', 's2_butter_slap_sprint', f);
+
+              // Scooter zooms left -> right, hitting exact slap point x=0.28 at local frame 98!
+              const sc = ASSETS['passing_scooter_bike.glb'].root;
+              sc.visible = true;
+              const scX = -4.2 + (f / 98) * 4.48;
+              sc.position.set(scX, 0.0, 0.85);
+              sc.rotation.y = Math.PI * 0.5;
+
+              if (f < 70) {
+                attachToBone('butter_stick.glb', 'hero_man_rigged_v2.glb', 'PropSocket_Hand_R', [0, 0, 0], 1.45);
+              } else if (f < 98) {
+                attachToBone('soggy_biscuit.glb', 'hero_man_rigged_v2.glb', 'PropSocket_Hand_R', [0, 0, 0], 1.45);
+              } else {
+                // Exact slap transfer: biscuit sticks to scooter side panel and rides away!
+                const bs = ASSETS['soggy_biscuit.glb'].root;
+                bs.visible = true;
+                bs.position.set(scX - 0.08, 0.72, 1.18);
+                bs.rotation.set(Math.PI * 0.5, 0, 0.2);
+                bs.scale.setScalar(1.35);
+              }
+
+              const slapShake = f >= 97 && f <= 105 ? Math.sin(f * 3.8) * 0.045 : 0;
+              camera.position.set(lerp(0.0, 0.65, smoothstep((f - 112) / 78)) + slapShake, 1.46, 4.55);
+              camera.lookAt(lerp(0.0, 0.75, smoothstep((f - 112) / 78)), 1.05, 0.0);
+
+            } else if (frame <= 690) {
+              // S3: WEDDING HALL - BRIDE HANDS WET WRENCH -> HERO BECOMES CEILING FAN (541..690)
+              const f = frame - 541;
+              scene.background = new THREE.Color(0x3a202c);
+              ASSETS['set_3_wedding_hall.glb'].root.visible = true;
+
+              const hero = ASSETS['hero_man_rigged_v2.glb'].root;
+              hero.visible = true;
+              const lift = f >= 105 ? smoothstep((f - 105) / 38) : 0;
+              hero.position.set(lerp(-0.55, 0.0, lift), lerp(0.0, 0.95, lift), -0.15);
+              hero.rotation.y = f >= 105 ? (f - 105) * 0.36 : 0.18;
+              playActionAt('hero_man_rigged_v2.glb', 's3_take_wrench_fan', f);
+
+              const bride = ASSETS['bride_woman_rigged_v2.glb'].root;
+              bride.visible = true;
+              bride.position.set(0.62, 0.0, -0.15);
+              bride.rotation.y = -0.35;
+              playActionAt('bride_woman_rigged_v2.glb', 's3_bride_hand_wrench', f);
+
+              // Precision handoff at exact local frame 60!
+              if (f < 60) {
+                attachToBone('wet_wrench.glb', 'bride_woman_rigged_v2.glb', 'PropSocket_Hand_R', [0, 0, 0], 1.25);
+              } else {
+                attachToBone('wet_wrench.glb', 'hero_man_rigged_v2.glb', 'PropSocket_Hand_R', [0, 0, 0], 1.25);
+              }
+
+              const fan = ASSETS['ceiling_fan_v2.glb'];
+              fan.root.visible = true;
+              fan.root.position.set(0.0, 2.75, -0.15);
+              const blades = fan.bones['FanBlades'];
+              if (blades) {
+                blades.rotation.y = f * (f >= 105 ? 0.42 : 0.08);
+              }
+
+              camera.position.set(0.0, lerp(1.48, 1.85, lift), lerp(4.35, 4.15, lift));
+              camera.lookAt(0.0, lerp(1.22, 1.85, lift), -0.15);
+
+            } else if (frame <= 840) {
+              // S4: LIVING ROOM - DEBATE CONFUSED BUFFALO + SOUP ON LEFT ELBOW (691..840)
+              const f = frame - 691;
+              scene.background = new THREE.Color(0x283230);
+              ASSETS['set_4_living_room.glb'].root.visible = true;
+
+              const hero = ASSETS['hero_man_rigged_v2.glb'].root;
+              hero.visible = true;
+              hero.position.set(-0.65, 0.0, 0.0);
+              hero.rotation.y = 0.34;
+              playActionAt('hero_man_rigged_v2.glb', 's4_debate_elbow_soup', f);
+
+              // Soup bowl stays level directly on Hero's bent left elbow!
+              attachToBone('soup_bowl.glb', 'hero_man_rigged_v2.glb', 'PropSocket_Elbow_L', [0, 0.055, 0], 1.22, true);
+
+              const buf = ASSETS['confused_buffalo.glb'].root;
+              buf.visible = true;
+              buf.position.set(0.76, 0.0, -0.10);
+              buf.rotation.y = Math.PI - 0.52 + Math.sin(f * 0.09) * 0.12;
+              buf.rotation.z = Math.sin(f * 0.13) * 0.08;
+
+              camera.position.set(Math.sin(f * 0.03) * 0.14, 1.38, 4.15);
+              camera.lookAt(0.05, 1.12, -0.10);
+
+            } else {
+              // S5: COURTROOM - UNCLE'S LEFT SLIPPER OWES $4,000,000 (841..975)
+              const f = frame - 841;
+              scene.background = new THREE.Color(0x1e1818);
+              ASSETS['set_5_courtroom.glb'].root.visible = true;
+
+              const uncle = ASSETS['uncle_man_rigged_v2.glb'].root;
+              uncle.visible = true;
+              uncle.position.set(0.0, 0.0, -0.55);
+              playActionAt('uncle_man_rigged_v2.glb', 's5_uncle_tax_panic', f);
+
+              const sl = ASSETS['left_slipper.glb'].root;
+              sl.visible = true;
+              const tremble = f >= 36 ? Math.sin(f * 2.4) * 0.015 : 0;
+              sl.position.set(-0.34 + tremble, 1.00, 0.35);
+              sl.rotation.y = 0.25 + tremble * 3.0;
+              sl.scale.setScalar(1.38);
+
+              // Spotlight on slipper + tax bill
+              spotLight.intensity = 5.5;
+              spotLight.target.position.set(0.0, 1.0, 0.35);
+
+              // Tax bill slams onto desk at local frame 34..40!
+              const tb = ASSETS['tax_bill_4m.glb'].root;
+              tb.visible = f >= 30;
+              const slam = smoothstep((f - 30) / 8);
+              tb.position.set(0.36, lerp(2.15, 1.04, slam), 0.42);
+              tb.rotation.set(lerp(0.2, 1.15, slam), -0.15, 0.0);
+              tb.scale.setScalar(1.28);
+
+              const slamShake = f >= 37 && f <= 46 ? Math.sin(f * 4.1) * 0.05 : 0;
+              const zoom = smoothstep((f - 35) / 95);
+              camera.position.set(slamShake, lerp(1.52, 1.38, zoom), lerp(4.05, 3.25, zoom));
+              camera.lookAt(0.0, lerp(1.18, 1.08, zoom), 0.15);
+            }
+
+            renderer.render(scene, camera);
+          };
+
+          window.__READY__ = true;
+          </script></body></html>`;
+
+          const server = http.createServer((req, res) => {
+            if (req.url === '/' || req.url === '/index.html') {
+              res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+              res.end(HTML);
+              return;
+            }
+            const clean = path.normalize(req.url.split('?')[0]).replace(/^\/+/, '');
+            const fp = path.join(process.cwd(), clean);
+            if (!fs.existsSync(fp)) { res.writeHead(404); res.end('Not found'); return; }
+            const ext = path.extname(fp).toLowerCase();
+            res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+            fs.createReadStream(fp).pipe(res);
+          });
+
+          await new Promise((r) => server.listen(0, '127.0.0.1', r));
+          const port = server.address().port;
+          const url = `http://127.0.0.1:${port}/`;
+
+          const browser = await chromium.launch({
+            headless: true,
+            args: [
+              '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+              '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
+              '--ignore-gpu-blocklist', '--enable-webgl', '--enable-webgl2'
+            ]
+          });
+
+          let framesToRender = [];
+          if (MODE === 'preview') {
+            framesToRender = [35, 110, 175, 225, 260, 325, 385, 444, 515, 580, 610, 675, 730, 775, 820, 865, 895, 955];
+          } else {
+            for (let f = START_FRAME; f <= END_FRAME; f++) framesToRender.push(f);
+          }
+
+          const buckets = Array.from({ length: TABS }, () => []);
+          framesToRender.forEach((f, i) => buckets[i % TABS].push(f));
+
+          await Promise.all(buckets.map(async (bucket, tid) => {
+            if (!bucket.length) return;
+            const ctx = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: 1 });
+            const page = await ctx.newPage();
+            page.on('pageerror', (e) => console.error(`[Tab ${tid} ERROR]`, e.message));
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 });
+            await page.waitForFunction(() => window.__READY__ === true, { timeout: 180000 });
+
+            for (const f of bucket) {
+              await page.evaluate((fr) => window.renderFrame(fr), f);
+              const outPath = path.join(OUT_DIR, `frame_${String(f).padStart(4, '0')}.png`);
+              await page.screenshot({ path: outPath, type: 'png' });
+            }
+            await ctx.close();
+          }));
+
+          await browser.close();
+          server.close();
+          console.log(`Rendered ${framesToRender.length} frames successfully!`);
+          RENDER_JS
+
+          MODE=preview TABS=3 WIDTH=360 HEIGHT=640 OUT_DIR=preview_frames node render_v2_worker.mjs
+
+          python3 - << 'PY'
+          import os, glob
+          from PIL import Image, ImageDraw
+          files = sorted(glob.glob("preview_frames/frame_*.png"))
+          cols, rows = 6, 3
+          sheet = Image.new("RGB", (360*cols, 640*rows), (12, 14, 20))
+          draw = ImageDraw.Draw(sheet)
+          for i, fp in enumerate(files[:18]):
+              im = Image.open(fp).convert("RGB")
+              x, y = (i % cols)*360, (i // cols)*640
+              sheet.paste(im, (x, y))
+              draw.rectangle([x+6, y+6, x+130, y+34], fill=(0,0,0))
+              draw.text((x+14, y+12), os.path.basename(fp), fill=(255, 225, 80))
+          sheet.save("v2_threejs_preview_contact_sheet.png")
+          print("Saved v2_threejs_preview_contact_sheet.png")
+          PY
+
+      - name: Upload Three.js Preview Contact Sheet
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-threejs-preview-contact-sheet
+          path: v2_threejs_preview_contact_sheet.png
+
+  render_workers:
+    if: ${{ inputs.preview_only != true }}
+    needs: fetch_pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Download v2 asset bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-v2-work-pack
+          path: work_pack
+
+      - name: Setup Node & Playwright Chromium
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright@1.49.1 three@0.170.0 >/dev/null 2>&1
+          npx playwright install chromium
+
+      - name: Render Worker Chunk (4 parallel Chromium WebGL2 tabs)
+        run: |
+          TOTAL=${{ inputs.total_frames }}
+          W=${{ matrix.worker }}
+          CHUNK=$(( (TOTAL + 19) / 20 ))
+          START=$(( (W - 1) * CHUNK + 1 ))
+          END=$(( W * CHUNK ))
+          if [ $END -gt $TOTAL ]; then END=$TOTAL; fi
+          echo "Worker $W rendering frames $START..$END of $TOTAL"
+
+          python3 - << 'EXTRACT_JS'
+          import re, glob
+          wf = next(p for p in sorted(glob.glob(".github/workflows/*.yml")) if "RENDER_JS" in open(p).read())
+          txt = open(wf).read()
+          m = re.search(r"cat << 'RENDER_JS' > render_v2_worker\.mjs\n(.*?)\n\s+RENDER_JS", txt, re.S)
+          assert m, "Could not extract render_v2_worker.mjs"
+          lines = m.group(1).splitlines()
+          indent = min(len(l) - len(l.lstrip()) for l in lines if l.strip())
+          with open("render_v2_worker.mjs", "w") as out:
+              out.write("\n".join(l[indent:] for l in lines))
+          EXTRACT_JS
+
+          MODE=range START_FRAME=$START END_FRAME=$END TABS=4 WIDTH=1080 HEIGHT=1920 OUT_DIR=frames_out node render_v2_worker.mjs
+          COUNT=$(ls -1 frames_out/frame_*.png | wc -l)
+          echo "Worker $W produced $COUNT PNG frames"
+          test "$COUNT" -gt 0
+
+      - name: Upload Rendered Frame Chunk
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-frames-worker-${{ matrix.worker }}
+          path: frames_out/frame_*.png
+          retention-days: 1
+
+  assemble_video:
+    if: ${{ inputs.preview_only != true }}
+    needs: [fetch_pack, render_workers]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download v2 audio bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-v2-work-pack
+          path: work_pack
+
+      - name: Download all 20 worker frame chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: v2-frames-worker-*
+          path: all_frames
+          merge-multiple: true
+
+      - name: Assemble Final 1080x1920 MP4 with Captions & Audio
+        run: |
+          set -euo pipefail
+          COUNT=$(ls -1 all_frames/frame_*.png | wc -l)
+          echo "Total assembled frames: $COUNT"
+          test "$COUNT" -ge 900
+
+          cat << 'SRT' > captions.srt
+          1
+          00:00:00,000 --> 00:00:06,500
+          If your neighbor's dog starts billing you
+          for barking in your dreams,
+
+          2
+          00:00:06,500 --> 00:00:11,500
+          most people hide their toothbrush in the microwave—
+          BIG mistake. It unlocks the dog's final form.
+
+          3
+          00:00:11,500 --> 00:00:18,000
+          Instead, butter both knees, slap a soggy biscuit
+          on a passing scooter, and sprint sideways to a wedding hall!
+
+          4
+          00:00:18,000 --> 00:00:23,000
+          If the bride hands you a wet wrench,
+          you are now legally a ceiling fan.
+
+          5
+          00:00:23,000 --> 00:00:28,000
+          Aggressively debate a confused buffalo about Wi-Fi
+          while balancing cold soup on your left elbow.
+
+          6
+          00:00:28,000 --> 00:00:32,500
+          And just like that, your uncle's left slipper
+          owes the government FOUR MILLION DOLLARS.
+          SRT
+
+          ffmpeg -y \
+            -framerate ${{ inputs.fps }} \
+            -i all_frames/frame_%04d.png \
+            -i work_pack/audio/narration_fast.wav \
+            -vf "subtitles=captions.srt:force_style='FontName=DejaVu Sans,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=55'" \
+            -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p \
+            -c:a aac -b:a 192k -ar 48000 -ac 2 \
+            -shortest -movflags +faststart \
+            weird_short_v2_threejs_final.mp4
+
+          ls -lh weird_short_v2_threejs_final.mp4
+
+      - name: Upload Final Video Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-v2-threejs-final-mp4
+          path: weird_short_v2_threejs_final.mp4
