@@ -1,0 +1,149 @@
+name: Render Weird Short from Drive (20 Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: "Cycles CPU samples per frame (16 fast / 32 high quality)"
+        required: false
+        default: "16"
+      res_scale:
+        description: "Resolution % of 1080x1920 (100 = full HD vertical)"
+        required: false
+        default: "100"
+
+env:
+  # Exact Google Drive File IDs for the 10 uploaded chunks of weird_short_20parallel_pack.zip (41.21 MB total)
+  # Make all 10 files "Anyone with the link -> Viewer" in Google Drive before running!
+  PART00_ID: "1gXksSZulFyuE-tJicbJ5XpThH7J1HukX"
+  PART01_ID: "199ILLIAtDyqo-HgHFZuuzIkxE7n0nWo8"
+  PART02_ID: "1mwPPQEpqzZRrOJ-cC9JR10uGzK2k2yR2"
+  PART03_ID: "1vxNXrWPA-wJnsGpD_GIpE9oBMry1pgfA"
+  PART04_ID: "1fhIoCBWFmYA59-85PhUG2bxX6WOEsBmQ"
+  PART05_ID: "1GEXQXtHXQeWtRwsBzMJMdtG973ehSkQy"
+  PART06_ID: "1I1BnXiIuHNm1vgWsu8-3fsjEGloax6wf"
+  PART07_ID: "1wGALy9j0Ln1VfP8ebymgbCXxsjN3aQqR"
+  PART08_ID: "13KFiu7-6Oih_5YeUJspXAHU0sfWi9RNr"
+  PART09_ID: "1ynZd3DwQLyteOhTE-9EfOpnFShDBqIoF"
+
+jobs:
+  fetch_pack:
+    name: Pull & Reassemble Pack from Google Drive
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install gdown & unzip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip python3-pip
+          pip3 install -q --break-system-packages gdown || pip3 install -q gdown
+
+      - name: Download 10 chunks from Google Drive & reassemble ZIP
+        run: |
+          mkdir -p chunks
+          gdown "$PART00_ID" -O chunks/part00
+          gdown "$PART01_ID" -O chunks/part01
+          gdown "$PART02_ID" -O chunks/part02
+          gdown "$PART03_ID" -O chunks/part03
+          gdown "$PART04_ID" -O chunks/part04
+          gdown "$PART05_ID" -O chunks/part05
+          gdown "$PART06_ID" -O chunks/part06
+          gdown "$PART07_ID" -O chunks/part07
+          gdown "$PART08_ID" -O chunks/part08
+          gdown "$PART09_ID" -O chunks/part09
+          cat chunks/part0* > weird_short_20parallel_pack.zip
+          unzip -t weird_short_20parallel_pack.zip | tail -n 3
+          ls -lh weird_short_20parallel_pack.zip
+
+      - name: Cache reassembled ZIP as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: weird_short_20parallel_pack.zip
+          retention-days: 1
+
+  render_shard:
+    name: Render Worker ${{ matrix.shard }} / 19
+    runs-on: ubuntu-latest
+    needs: fetch_pack
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Install Blender & FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq blender unzip ffmpeg python3-pil
+
+      - name: Download reassembled pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: .
+
+      - name: Unpack 3D assets & scripts
+        run: |
+          mkdir -p work_pack shard_frames
+          unzip -q weird_short_20parallel_pack.zip -d work_pack
+
+      - name: Render shard ${{ matrix.shard }} (Blender CPU Cycles)
+        run: |
+          blender --background --python work_pack/weird_short_pack/scripts/render_weird_short.py -- \
+            --shard "${{ matrix.shard }}" \
+            --num-shards 20 \
+            --samples "${{ github.event.inputs.samples || '16' }}" \
+            --res-scale "${{ github.event.inputs.res_scale || '100' }}" \
+            --assets "work_pack/weird_short_pack/assets" \
+            --out "shard_frames"
+
+      - name: Upload shard frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.shard }}
+          path: shard_frames/*.png
+          retention-days: 3
+
+  assemble:
+    name: Assemble Captions, Pill Badges & Audio MP4
+    runs-on: ubuntu-latest
+    needs: render_shard
+
+    steps:
+      - name: Install FFmpeg & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip ffmpeg python3-pil fonts-dejavu-core
+
+      - name: Download reassembled pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: .
+
+      - name: Unpack scripts & audio
+        run: |
+          mkdir -p work_pack all_frames
+          unzip -q weird_short_20parallel_pack.zip -d work_pack
+
+      - name: Download all 20 frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          path: all_frames
+          merge-multiple: true
+
+      - name: Encode final 1080x1920 MP4 with pill badges, captions & narration
+        run: |
+          python3 work_pack/weird_short_pack/scripts/assemble_short.py \
+            --frames all_frames \
+            --audio work_pack/weird_short_pack/audio/narration_fast.wav \
+            --out weird_short_final_1080x1920.mp4
+          ls -lh weird_short_final_1080x1920.mp4
+
+      - name: Upload final rendered Short
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-final-mp4
+          path: weird_short_final_1080x1920.mp4
+          retention-days: 14
