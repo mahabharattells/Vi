@@ -1,0 +1,210 @@
+name: Render Weird Short from Drive (20 Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: "Cycles CPU samples per frame (16 fast / 32 high quality)"
+        required: false
+        default: "16"
+      res_scale:
+        description: "Resolution % of 1080x1920 (100 = full HD vertical)"
+        required: false
+        default: "100"
+
+env:
+  BLENDER_VERSION: "4.2.3"
+  # Exact Google Drive File IDs for the 10 public chunks of weird_short_20parallel_pack.zip (41.21 MB total)
+  PART00_ID: "1gXksSZulFyuE-tJicbJ5XpThH7J1HukX"
+  PART01_ID: "199ILLIAtDyqo-HgHFZuuzIkxE7n0nWo8"
+  PART02_ID: "1mwPPQEpqzZRrOJ-cC9JR10uGzK2k2yR2"
+  PART03_ID: "1vxNXrWPA-wJnsGpD_GIpE9oBMry1pgfA"
+  PART04_ID: "1fhIoCBWFmYA59-85PhUG2bxX6WOEsBmQ"
+  PART05_ID: "1GEXQXtHXQeWtRwsBzMJMdtG973ehSkQy"
+  PART06_ID: "1I1BnXiIuHNm1vgWsu8-3fsjEGloax6wf"
+  PART07_ID: "1wGALy9j0Ln1VfP8ebymgbCXxsjN3aQqR"
+  PART08_ID: "13KFiu7-6Oih_5YeUJspXAHU0sfWi9RNr"
+  PART09_ID: "1ynZd3DwQLyteOhTE-9EfOpnFShDBqIoF"
+
+jobs:
+  fetch_pack:
+    name: Pull Pack & Warm Blender 4.2.3 LTS Cache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cache official Blender ${{ env.BLENDER_VERSION }} LTS
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /tmp/blender-bin
+          key: blender-linux-${{ env.BLENDER_VERSION }}
+
+      - name: Download official Blender ${{ env.BLENDER_VERSION }} LTS
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/blender-bin
+          curl -fsSL "https://download.blender.org/release/Blender4.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz" -o /tmp/blender.tar.xz
+          tar -xf /tmp/blender.tar.xz -C /tmp/blender-bin --strip-components=1
+          rm -f /tmp/blender.tar.xz
+
+      - name: Install gdown & unzip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip python3-pip
+          pip3 install -q --break-system-packages gdown || pip3 install -q gdown
+
+      - name: Download 10 chunks from Google Drive & reassemble ZIP
+        run: |
+          mkdir -p chunks
+          gdown "$PART00_ID" -O chunks/part00
+          gdown "$PART01_ID" -O chunks/part01
+          gdown "$PART02_ID" -O chunks/part02
+          gdown "$PART03_ID" -O chunks/part03
+          gdown "$PART04_ID" -O chunks/part04
+          gdown "$PART05_ID" -O chunks/part05
+          gdown "$PART06_ID" -O chunks/part06
+          gdown "$PART07_ID" -O chunks/part07
+          gdown "$PART08_ID" -O chunks/part08
+          gdown "$PART09_ID" -O chunks/part09
+          cat chunks/part0* > weird_short_20parallel_pack.zip
+          unzip -t weird_short_20parallel_pack.zip | tail -n 3
+          ls -lh weird_short_20parallel_pack.zip
+
+      - name: Cache reassembled ZIP as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: weird_short_20parallel_pack.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  render_shard:
+    name: Render Worker ${{ matrix.shard }} / 19
+    runs-on: ubuntu-latest
+    needs: fetch_pack
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Restore Blender ${{ env.BLENDER_VERSION }} LTS
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /tmp/blender-bin
+          key: blender-linux-${{ env.BLENDER_VERSION }}
+
+      - name: Download Blender if cache missed
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/blender-bin
+          curl -fsSL "https://download.blender.org/release/Blender4.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz" -o /tmp/blender.tar.xz
+          tar -xf /tmp/blender.tar.xz -C /tmp/blender-bin --strip-components=1
+          rm -f /tmp/blender.tar.xz
+
+      - name: Install headless GL/X11 libs & unzip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1
+
+      - name: Download reassembled pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: .
+
+      - name: Unpack 3D assets & patch script for Blender 4.2 LTS
+        run: |
+          mkdir -p work_pack shard_frames
+          unzip -q weird_short_20parallel_pack.zip -d work_pack
+          python3 - << 'PYEOF'
+          p = "work_pack/weird_short_pack/scripts/render_weird_short.py"
+          s = open(p, "r").read()
+          s = s.replace(
+              'bsdf.inputs["Emission"].default_value = (*emission, 1.0)',
+              '(bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")).default_value = (*emission, 1.0)'
+          )
+          s = s.replace(
+              'out_path = os.path.join(args.out, f"frame_{f:04d}.png")',
+              'out_path = os.path.abspath(os.path.join(args.out, f"frame_{f:04d}.png"))'
+          )
+          open(p, "w").write(s)
+          PYEOF
+
+      - name: Render shard ${{ matrix.shard }} (Blender 4.2.3 CPU Cycles)
+        run: |
+          /tmp/blender-bin/blender --version
+          /tmp/blender-bin/blender --background --python-exit-code 1 \
+            --python "$PWD/work_pack/weird_short_pack/scripts/render_weird_short.py" -- \
+            --shard "${{ matrix.shard }}" \
+            --num-shards 20 \
+            --samples "${{ github.event.inputs.samples || '16' }}" \
+            --res-scale "${{ github.event.inputs.res_scale || '100' }}" \
+            --assets "$PWD/work_pack/weird_short_pack/assets" \
+            --out "$PWD/shard_frames"
+          COUNT=$(find "$PWD/shard_frames" -maxdepth 1 -name 'frame_*.png' | wc -l)
+          echo "Shard ${{ matrix.shard }} produced $COUNT frames"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "ERROR: No frames produced by shard ${{ matrix.shard }}" >&2
+            exit 1
+          fi
+
+      - name: Upload shard frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.shard }}
+          path: shard_frames/frame_*.png
+          retention-days: 3
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble Captions, Pill Badges & Audio MP4
+    runs-on: ubuntu-latest
+    needs: render_shard
+
+    steps:
+      - name: Install FFmpeg & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip ffmpeg python3-pil fonts-dejavu-core
+
+      - name: Download reassembled pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: .
+
+      - name: Unpack scripts & audio
+        run: |
+          mkdir -p work_pack all_frames
+          unzip -q weird_short_20parallel_pack.zip -d work_pack
+
+      - name: Download all 20 frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          path: all_frames
+          merge-multiple: true
+
+      - name: Verify downloaded frames & encode final 1080x1920 MP4
+        run: |
+          COUNT=$(find all_frames -maxdepth 1 -name 'frame_*.png' | wc -l)
+          echo "Total assembled frames found: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "ERROR: No frames in all_frames" >&2
+            ls -la all_frames
+            exit 1
+          fi
+          python3 work_pack/weird_short_pack/scripts/assemble_short.py \
+            --frames all_frames \
+            --audio work_pack/weird_short_pack/audio/narration_fast.wav \
+            --out weird_short_final_1080x1920.mp4
+          ls -lh weird_short_final_1080x1920.mp4
+
+      - name: Upload final rendered Short
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-final-mp4
+          path: weird_short_final_1080x1920.mp4
+          retention-days: 14
+          if-no-files-found: error
