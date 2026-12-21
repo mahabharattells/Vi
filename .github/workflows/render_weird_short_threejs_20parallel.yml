@@ -1,0 +1,599 @@
+name: Render Weird Short — Turbo Three.js WebGL2 PBR (20 Workers x 4 Tabs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      local_tabs:
+        description: "Parallel Chromium WebGL2 tabs per worker (4 = fastest on 4-core runner)"
+        required: false
+        default: "4"
+      exposure:
+        description: "ACES Filmic studio exposure (1.12 default)"
+        required: false
+        default: "1.12"
+
+env:
+  # Exact Google Drive File IDs for the 10 public chunks of weird_short_20parallel_pack.zip (41.21 MB total)
+  PART00_ID: "1gXksSZulFyuE-tJicbJ5XpThH7J1HukX"
+  PART01_ID: "199ILLIAtDyqo-HgHFZuuzIkxE7n0nWo8"
+  PART02_ID: "1mwPPQEpqzZRrOJ-cC9JR10uGzK2k2yR2"
+  PART03_ID: "1vxNXrWPA-wJnsGpD_GIpE9oBMry1pgfA"
+  PART04_ID: "1fhIoCBWFmYA59-85PhUG2bxX6WOEsBmQ"
+  PART05_ID: "1GEXQXtHXQeWtRwsBzMJMdtG973ehSkQy"
+  PART06_ID: "1I1BnXiIuHNm1vgWsu8-3fsjEGloax6wf"
+  PART07_ID: "1wGALy9j0Ln1VfP8ebymgbCXxsjN3aQqR"
+  PART08_ID: "13KFiu7-6Oih_5YeUJspXAHU0sfWi9RNr"
+  PART09_ID: "1ynZd3DwQLyteOhTE-9EfOpnFShDBqIoF"
+
+jobs:
+  fetch_pack:
+    name: Pull 3D Pack from Google Drive & Warm Playwright Cache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-threejs-v1-${{ runner.os }}
+
+      - name: Pre-warm Playwright Chromium cache
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: |
+          npm install --no-save --no-audit --no-fund playwright
+          npx playwright install chromium
+
+      - name: Install gdown & unzip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip python3-pip
+          pip3 install -q --break-system-packages gdown || pip3 install -q gdown
+
+      - name: Download 10 public chunks from Google Drive & reassemble ZIP
+        run: |
+          mkdir -p chunks
+          gdown "$PART00_ID" -O chunks/part00
+          gdown "$PART01_ID" -O chunks/part01
+          gdown "$PART02_ID" -O chunks/part02
+          gdown "$PART03_ID" -O chunks/part03
+          gdown "$PART04_ID" -O chunks/part04
+          gdown "$PART05_ID" -O chunks/part05
+          gdown "$PART06_ID" -O chunks/part06
+          gdown "$PART07_ID" -O chunks/part07
+          gdown "$PART08_ID" -O chunks/part08
+          gdown "$PART09_ID" -O chunks/part09
+          cat chunks/part0* > weird_short_20parallel_pack.zip
+          unzip -t weird_short_20parallel_pack.zip | tail -n 3
+          ls -lh weird_short_20parallel_pack.zip
+
+      - name: Upload reassembled pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: weird_short_20parallel_pack.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  render_shard:
+    name: Three.js WebGL2 Worker ${{ matrix.shard }} / 19
+    runs-on: ubuntu-latest
+    needs: fetch_pack
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Restore Playwright Chromium cache
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-threejs-v1-${{ runner.os }}
+
+      - name: Install Playwright, Three.js & Chromium system deps (ZERO Blender!)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright three
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install chromium --with-deps
+          else
+            npx playwright install-deps chromium
+          fi
+
+      - name: Download & unpack 3D GLB pack
+        run: |
+          mkdir -p work_pack shard_frames
+          ls -la
+      - uses: actions/download-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: .
+      - name: Unpack ZIP
+        run: |
+          unzip -q weird_short_20parallel_pack.zip -d work_pack
+          ls -lh work_pack/weird_short_pack/assets
+
+      - name: Write Three.js WebGL2 Studio PBR Renderer (Shadows + PMREM Reflections + ACES)
+        run: |
+          cat << 'HTMLEOF' > renderer.html
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <meta charset="utf-8" />
+            <style>
+              html, body { margin: 0; padding: 0; overflow: hidden; background: #000; width: 1080px; height: 1920px; }
+              canvas { display: block; width: 1080px; height: 1920px; }
+            </style>
+            <script type="importmap">
+              {
+                "imports": {
+                  "three": "/node_modules/three/build/three.module.js",
+                  "three/addons/": "/node_modules/three/examples/jsm/"
+                }
+              }
+            </script>
+          </head>
+          <body>
+          <script type="module">
+            import * as THREE from 'three';
+            import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+            import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+            const W = 1080, H = 1920;
+            const SCENES = [
+              { id: 0, name: 'dog_bills_you',    start: 1,   end: 195, bg: [0.14, 0.19, 0.30], floor: [0.24, 0.28, 0.40], wall: [0.14, 0.19, 0.32] },
+              { id: 1, name: 'microwave_boss',   start: 196, end: 345, bg: [0.20, 0.12, 0.14], floor: [0.86, 0.84, 0.80], wall: [0.28, 0.16, 0.18] },
+              { id: 2, name: 'butter_scooter',   start: 346, end: 540, bg: [0.24, 0.38, 0.56], floor: [0.30, 0.31, 0.34], wall: [0.32, 0.50, 0.72] },
+              { id: 3, name: 'bride_wrench_fan', start: 541, end: 690, bg: [0.34, 0.24, 0.28], floor: [0.94, 0.90, 0.86], wall: [0.56, 0.34, 0.42] },
+              { id: 4, name: 'buffalo_wifi',     start: 691, end: 840, bg: [0.16, 0.26, 0.24], floor: [0.80, 0.84, 0.78], wall: [0.18, 0.32, 0.28] },
+              { id: 5, name: 'slipper_4m_bill',  start: 841, end: 975, bg: [0.10, 0.09, 0.14], floor: [0.16, 0.14, 0.20], wall: [0.10, 0.09, 0.16] },
+            ];
+
+            const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+            renderer.setSize(W, H, false);
+            renderer.setPixelRatio(1);
+            renderer.outputColorSpace = THREE.SRGBColorSpace;
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = parseFloat(new URLSearchParams(location.search).get('exposure') || '1.12');
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            document.body.appendChild(renderer.domElement);
+
+            // Studio HDRI reflections via PMREMGenerator + RoomEnvironment
+            const pmrem = new THREE.PMREMGenerator(renderer);
+            const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+            const studioEnv = envRT.texture;
+
+            const loader = new GLTFLoader();
+            const glbCache = new Map();
+            function loadGLB(filename) {
+              if (!glbCache.has(filename)) {
+                glbCache.set(filename, new Promise((resolve, reject) => {
+                  loader.load(`/assets/${filename}`, resolve, undefined, reject);
+                }));
+              }
+              return glbCache.get(filename);
+            }
+
+            // Convert Blender (x, y, z) -> Three.js (x, z, y) with camera at +Z, wall at -Z
+            const bPos = (bx, by, bz) => new THREE.Vector3(bx, bz, by);
+            const linCol = (rgb) => new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.LinearSRGBColorSpace);
+            // Convert Blender lens (mm, 36mm horizontal sensor) to Three.js vertical FOV for 9:16
+            function lensToVFov(lensMm) {
+              // Blender sensor_fit AUTO on portrait uses 36mm on vertical axis
+              return 2 * Math.atan(36 / (2 * lensMm)) * (180 / Math.PI);
+            }
+
+            let activeSid = -1;
+            let scene = null;
+            let camera = null;
+            let actors = {};
+            let mixers = [];
+
+            async function importActor(filename, loc, rotZ, targetHeight, actionName = null) {
+              const gltf = await loadGLB(filename);
+              const root = new THREE.Group();
+              const model = gltf.scene;
+              root.add(model);
+
+              model.traverse((obj) => {
+                if (obj.isMesh) {
+                  obj.castShadow = true;
+                  obj.receiveShadow = true;
+                  const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+                  for (const m of mats) {
+                    if (m) {
+                      m.envMapIntensity = 1.25;
+                      m.needsUpdate = true;
+                    }
+                  }
+                }
+              });
+
+              // Normalize height & sit flush on y=0
+              root.updateMatrixWorld(true);
+              const box = new THREE.Box3().setFromObject(model);
+              const size = new THREE.Vector3();
+              box.getSize(size);
+              if (targetHeight && size.y > 0.001) {
+                const sc = targetHeight / size.y;
+                model.scale.setScalar(sc);
+                root.updateMatrixWorld(true);
+                const box2 = new THREE.Box3().setFromObject(model);
+                model.position.y -= box2.min.y;
+              }
+
+              root.position.copy(bPos(loc[0], loc[1], loc[2]));
+              root.rotation.y = rotZ;
+              scene.add(root);
+
+              if (actionName && gltf.animations && gltf.animations.length > 0) {
+                const mixer = new THREE.AnimationMixer(model);
+                const clip = gltf.animations.find(a => a.name.includes(actionName)) || gltf.animations[0];
+                const act = mixer.clipAction(clip);
+                act.play();
+                mixers.push(mixer);
+              }
+              return root;
+            }
+
+            function setupStudioLightsAndStage(cfg) {
+              scene = new THREE.Scene();
+              scene.background = linCol(cfg.bg);
+              scene.environment = studioEnv;
+              scene.fog = new THREE.Fog(linCol(cfg.bg), 7.5, 19.0);
+
+              // Hemisphere bounce + 3-point soft-shadow studio rig
+              const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x262a36, 0.72);
+              scene.add(hemi);
+
+              const key = new THREE.DirectionalLight(0xfff7eb, 2.75);
+              key.position.set(2.8, 4.8, 4.4);
+              key.castShadow = true;
+              key.shadow.mapSize.set(2048, 2048);
+              key.shadow.camera.near = 0.5;
+              key.shadow.camera.far = 18;
+              const d = 3.6;
+              key.shadow.camera.left = -d;
+              key.shadow.camera.right = d;
+              key.shadow.camera.top = d;
+              key.shadow.camera.bottom = -d;
+              key.shadow.bias = -0.0004;
+              key.shadow.normalBias = 0.025;
+              key.shadow.radius = 3.0;
+              scene.add(key);
+
+              const fill = new THREE.DirectionalLight(0xcce0ff, 1.2);
+              fill.position.set(-3.4, 2.6, 3.2);
+              scene.add(fill);
+
+              const rim = new THREE.DirectionalLight(0xf5f9ff, 1.75);
+              rim.position.set(0.0, 4.0, -2.8);
+              scene.add(rim);
+
+              // Semi-reflective PBR studio floor (clearcoat reflections + soft shadows)
+              const floorMat = new THREE.MeshPhysicalMaterial({
+                color: linCol(cfg.floor),
+                roughness: 0.30,
+                metalness: 0.06,
+                clearcoat: 0.42,
+                clearcoatRoughness: 0.24,
+                envMapIntensity: 1.25,
+              });
+              const floor = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), floorMat);
+              floor.rotation.x = -Math.PI / 2;
+              floor.receiveShadow = true;
+              scene.add(floor);
+
+              // Crisp studio backdrop wall
+              const wallMat = new THREE.MeshStandardMaterial({
+                color: linCol(cfg.wall),
+                roughness: 0.72,
+                metalness: 0.02,
+                envMapIntensity: 0.7,
+              });
+              const wall = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), wallMat);
+              wall.position.set(0, 5.0, -3.6);
+              wall.receiveShadow = true;
+              scene.add(wall);
+            }
+
+            function setupCamera(loc, target, lens = 42.0) {
+              camera = new THREE.PerspectiveCamera(lensToVFov(lens), W / H, 0.05, 60);
+              camera.position.copy(bPos(loc[0], loc[1], loc[2]));
+              camera.lookAt(bPos(target[0], target[1], target[2]));
+            }
+
+            async function buildScene(sid) {
+              const cfg = SCENES[sid];
+              mixers = [];
+              actors = {};
+              setupStudioLightsAndStage(cfg);
+
+              if (sid === 0) {
+                actors.hero = await importActor('hero_man_rigged.glb', [-0.55, 0.0, 0.0], 0.35, 1.78, 'shock_recoil');
+                actors.dog  = await importActor('dog_boss.glb', [0.52, 0.35, 0.0], -0.45, 1.18);
+                setupCamera([0.15, 4.15, 1.35], [0.0, 0.1, 0.92], 44.0);
+              } else if (sid === 1) {
+                const cntMat = new THREE.MeshPhysicalMaterial({
+                  color: linCol([0.78, 0.74, 0.68]),
+                  roughness: 0.35,
+                  metalness: 0.05,
+                  clearcoat: 0.35,
+                  envMapIntensity: 1.1,
+                });
+                const cnt = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.90, 1.0), cntMat);
+                cnt.position.set(0.0, 0.45, 0.0);
+                cnt.castShadow = true;
+                cnt.receiveShadow = true;
+                scene.add(cnt);
+                actors.mw  = await importActor('microwave_toothbrush.glb', [-0.08, 0.08, 0.90], 0.18, 0.92);
+                actors.dog = await importActor('dog_boss.glb', [0.68, -0.85, 0.0], -0.35, 1.70);
+                setupCamera([0.15, 3.85, 1.48], [0.05, 0.0, 1.15], 44.0);
+              } else if (sid === 2) {
+                actors.hero   = await importActor('hero_man_rigged.glb', [-0.62, 0.15, 0.0], 0.25, 1.78);
+                actors.bike   = await importActor('passing_scooter_bike.glb', [1.15, -0.35, 0.0], -1.45, 1.22);
+                actors.butter = await importActor('butter_soggy_biscuit.glb', [0.02, 0.72, 0.42], 0.15, 0.52);
+                setupCamera([0.0, 4.55, 1.38], [0.0, 0.0, 0.88], 42.0);
+              } else if (sid === 3) {
+                actors.bride = await importActor('bride_woman_rigged.glb', [-0.48, 0.0, 0.0], 0.25, 1.62, 'hand_wet_wrench');
+                actors.dress = await importActor('wedding_dress_veil.glb', [-0.48, 0.04, 0.0], 0.25, 1.55);
+                actors.fan   = await importActor('wet_wrench_ceiling_fan.glb', [0.42, 0.15, 0.72], -0.2, 1.25);
+                setupCamera([0.05, 4.35, 1.45], [0.0, 0.0, 1.05], 44.0);
+              } else if (sid === 4) {
+                actors.hero    = await importActor('hero_man_rigged.glb', [-0.62, 0.1, 0.0], 0.55, 1.78, 'debate_argue');
+                actors.buffalo = await importActor('confused_buffalo.glb', [0.48, 0.0, 0.0], -0.55, 1.68);
+                setupCamera([0.0, 4.35, 1.38], [0.0, 0.0, 0.95], 42.0);
+              } else {
+                actors.uncle = await importActor('uncle_man_rigged.glb', [-0.62, -0.45, 0.0], 0.35, 1.82, 'tax_panic');
+                actors.bill  = await importActor('soup_slipper_bill.glb', [0.24, 0.35, 0.36], -0.12, 1.08);
+                setupCamera([0.12, 3.65, 1.25], [0.05, 0.1, 0.82], 44.0);
+              }
+              activeSid = sid;
+            }
+
+            function sceneForFrame(f) {
+              for (const s of SCENES) {
+                if (f >= s.start && f <= s.end) return s;
+              }
+              return SCENES[SCENES.length - 1];
+            }
+
+            window.renderFrame = async (f) => {
+              const cfg = sceneForFrame(f);
+              if (cfg.id !== activeSid) {
+                await buildScene(cfg.id);
+              }
+              const localAnimSec = ((f - cfg.start) % 30) / 30.0;
+              for (const m of mixers) m.setTime(localAnimSec);
+
+              const t = (f - cfg.start) / Math.max(1, cfg.end - cfg.start);
+              const snap = 1.0 - 0.16 * (0.5 - 0.5 * Math.cos(t * Math.PI * 2.0));
+              camera.fov = lensToVFov(42.0 + 10.0 * (1.0 - snap));
+              camera.updateProjectionMatrix();
+
+              if (cfg.id === 0) {
+                actors.dog.rotation.y = -0.45 + 0.18 * Math.sin(t * Math.PI * 6.0);
+                actors.dog.position.y = 0.04 * Math.abs(Math.sin(t * Math.PI * 6.0));
+                actors.hero.rotation.y = 0.35 + 0.08 * Math.sin(t * Math.PI * 4.0);
+              } else if (cfg.id === 1) {
+                actors.mw.position.y = 0.90 + 0.025 * Math.sin(t * Math.PI * 12.0);
+                actors.dog.scale.setScalar(1.0 + 0.18 * t);
+                actors.dog.rotation.y = -0.35 + 0.25 * Math.sin(t * Math.PI * 5.0);
+              } else if (cfg.id === 2) {
+                actors.bike.position.x = 1.95 - 3.90 * t;
+                actors.butter.position.y = 0.42 + 0.08 * Math.sin(t * Math.PI * 8.0);
+                actors.hero.rotation.y = 0.25 + 0.30 * Math.sin(t * Math.PI * 6.0);
+              } else if (cfg.id === 3) {
+                actors.fan.rotation.y = -0.2 + t * Math.PI * 6.0;
+                actors.bride.rotation.y = 0.25 + 0.12 * Math.sin(t * Math.PI * 4.0);
+              } else if (cfg.id === 4) {
+                actors.buffalo.rotation.y = -0.55 + 0.22 * Math.sin(t * Math.PI * 5.0);
+                actors.hero.position.y = 0.05 * Math.abs(Math.sin(t * Math.PI * 8.0));
+              } else {
+                actors.bill.position.y = 0.36 + 0.06 * Math.sin(t * Math.PI * 4.0);
+                actors.bill.rotation.y = -0.12 + 0.10 * Math.sin(t * Math.PI * 3.0);
+                actors.uncle.rotation.y = 0.35 - 0.15 * Math.sin(t * Math.PI * 3.0);
+              }
+
+              renderer.render(scene, camera);
+              return true;
+            };
+            window.__RENDERER_READY = true;
+          </script>
+          </body>
+          </html>
+          HTMLEOF
+
+          cat << 'JSEOF' > render_worker.mjs
+          import http from 'http';
+          import fs from 'fs';
+          import path from 'path';
+          import { chromium } from 'playwright';
+
+          const TOTAL_FRAMES = 975;
+          const SHARD = parseInt(process.env.SHARD || '0', 10);
+          const NUM_SHARDS = parseInt(process.env.NUM_SHARDS || '20', 10);
+          const LOCAL_TABS = parseInt(process.env.LOCAL_TABS || '4', 10);
+          const EXPOSURE = process.env.EXPOSURE || '1.12';
+          const OUT_DIR = path.resolve(process.env.OUT_DIR || 'shard_frames');
+          const ASSETS_DIR = path.resolve('work_pack/weird_short_pack/assets');
+          fs.mkdirSync(OUT_DIR, { recursive: true });
+
+          // Contiguous frame slice per worker so each worker loads minimal GLB scenes
+          const perShard = Math.ceil(TOTAL_FRAMES / NUM_SHARDS);
+          const startFrame = SHARD * perShard + 1;
+          const endFrame = Math.min(TOTAL_FRAMES, (SHARD + 1) * perShard);
+          const frames = [];
+          for (let f = startFrame; f <= endFrame; f++) frames.push(f);
+          console.log(`[Worker ${SHARD}/${NUM_SHARDS}] Rendering frames ${startFrame}..${endFrame} (${frames.length} frames) across ${LOCAL_TABS} Chromium WebGL2 tabs`);
+
+          const MIME = {
+            '.html': 'text/html',
+            '.js': 'application/javascript',
+            '.mjs': 'application/javascript',
+            '.glb': 'model/gltf-binary',
+            '.png': 'image/png',
+          };
+
+          const server = http.createServer((req, res) => {
+            const urlPath = (req.url || '/').split('?')[0];
+            let filePath;
+            if (urlPath === '/' || urlPath === '/renderer.html') {
+              filePath = path.resolve('renderer.html');
+            } else if (urlPath.startsWith('/assets/')) {
+              filePath = path.join(ASSETS_DIR, urlPath.slice('/assets/'.length));
+            } else if (urlPath.startsWith('/node_modules/')) {
+              filePath = path.resolve(urlPath.slice(1));
+            } else {
+              res.writeHead(404); res.end('Not found'); return;
+            }
+            if (!fs.existsSync(filePath)) {
+              res.writeHead(404); res.end('Missing: ' + filePath); return;
+            }
+            const ext = path.extname(filePath);
+            res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+            fs.createReadStream(filePath).pipe(res);
+          });
+
+          await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+          const port = server.address().port;
+          const baseUrl = `http://127.0.0.1:${port}/renderer.html?exposure=${encodeURIComponent(EXPOSURE)}`;
+
+          const browser = await chromium.launch({
+            headless: true,
+            args: [
+              '--use-gl=angle',
+              '--use-angle=swiftshader',
+              '--enable-webgl',
+              '--enable-unsafe-swiftshader',
+              '--ignore-gpu-blocklist',
+              '--no-sandbox',
+              '--disable-dev-shm-usage',
+            ],
+          });
+
+          const tabs = Math.min(LOCAL_TABS, Math.max(1, frames.length));
+          const buckets = Array.from({ length: tabs }, () => []);
+          // Contiguous sub-buckets per tab for max scene cache hits
+          const perTab = Math.ceil(frames.length / tabs);
+          for (let i = 0; i < frames.length; i++) {
+            buckets[Math.min(tabs - 1, Math.floor(i / perTab))].push(frames[i]);
+          }
+
+          let done = 0;
+          const t0 = Date.now();
+          await Promise.all(buckets.map(async (bucket, tid) => {
+            if (bucket.length === 0) return;
+            const ctx = await browser.newContext({ viewport: { width: 1080, height: 1920 }, deviceScaleFactor: 1 });
+            const page = await ctx.newPage();
+            page.on('pageerror', (err) => { console.error(`[Tab ${tid} PAGEERROR]`, err); });
+            await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+            await page.waitForFunction(() => window.__RENDERER_READY === true, { timeout: 60000 });
+
+            for (const f of bucket) {
+              await page.evaluate((frameNum) => window.renderFrame(frameNum), f);
+              const outPath = path.join(OUT_DIR, `frame_${String(f).padStart(4, '0')}.png`);
+              await page.screenshot({ path: outPath, type: 'png' });
+              done++;
+              if (done % 10 === 0 || done === frames.length) {
+                const sec = ((Date.now() - t0) / 1000).toFixed(1);
+                console.log(`[Worker ${SHARD}] ${done}/${frames.length} frames (${sec}s)`);
+              }
+            }
+            await ctx.close();
+          }));
+
+          await browser.close();
+          server.close();
+          console.log(`[Worker ${SHARD}] DONE! ${done} frames written to ${OUT_DIR}`);
+          JSEOF
+
+      - name: Render shard ${{ matrix.shard }} (Three.js WebGL2 PBR x ${{ inputs.local_tabs || '4' }} tabs)
+        env:
+          SHARD: ${{ matrix.shard }}
+          NUM_SHARDS: "20"
+          LOCAL_TABS: ${{ inputs.local_tabs || '4' }}
+          EXPOSURE: ${{ inputs.exposure || '1.12' }}
+          OUT_DIR: shard_frames
+        run: |
+          node render_worker.mjs
+          COUNT=$(find shard_frames -maxdepth 1 -name 'frame_*.png' | wc -l)
+          echo "Shard ${{ matrix.shard }} produced $COUNT frames"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "ERROR: No frames produced by shard ${{ matrix.shard }}" >&2
+            exit 1
+          fi
+
+      - name: Upload shard frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.shard }}
+          path: shard_frames/frame_*.png
+          retention-days: 3
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble Pill Badges, Bold Captions & Narration MP4
+    runs-on: ubuntu-latest
+    needs: render_shard
+
+    steps:
+      - name: Install FFmpeg & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip ffmpeg python3-pil fonts-dejavu-core
+
+      - name: Download reassembled pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: weird-short-pack-zip
+          path: .
+
+      - name: Unpack scripts & audio
+        run: |
+          mkdir -p work_pack all_frames
+          unzip -q weird_short_20parallel_pack.zip -d work_pack
+
+      - name: Download all 20 frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          path: all_frames
+          merge-multiple: true
+
+      - name: Encode final 1080x1920 MP4 with pill badges, captions & narration
+        run: |
+          COUNT=$(find all_frames -maxdepth 1 -name 'frame_*.png' | wc -l)
+          echo "Total assembled frames found: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "ERROR: No frames found in all_frames" >&2
+            exit 1
+          fi
+          python3 work_pack/weird_short_pack/scripts/assemble_short.py \
+            --frames all_frames \
+            --audio work_pack/weird_short_pack/audio/narration_fast.wav \
+            --out weird_short_final_1080x1920.mp4
+          ls -lh weird_short_final_1080x1920.mp4
+
+      - name: Upload final rendered Short
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-final-mp4
+          path: weird_short_final_1080x1920.mp4
+          retention-days: 14
+          if-no-files-found: error
