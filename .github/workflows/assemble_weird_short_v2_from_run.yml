@@ -1,0 +1,112 @@
+name: Assemble Weird Short v2 (No Re-Render - Reuse Existing Frames)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Optional: Workflow Run ID with the 975 rendered frames (leave blank to auto-pick latest run)'
+        type: string
+        default: ''
+      fps:
+        description: 'Frames per second'
+        type: number
+        default: 30
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  assemble_only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Install FFmpeg and DejaVu fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Download existing 975 frames & audio from previous run
+        run: |
+          set -euo pipefail
+          RUN_ID="${{ inputs.run_id }}"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list \
+              --workflow "Render Weird Short v2 (Drive Pull + Three.js WebGL2 PBR - 20 Parallel)" \
+              --limit 5 \
+              --json databaseId,status \
+              --jq '[.[] | select(.status=="completed")][0].databaseId')
+          fi
+          echo "Using existing Run ID: $RUN_ID"
+          test -n "$RUN_ID" -a "$RUN_ID" != "null"
+
+          mkdir -p work_pack all_frames
+          gh run download "$RUN_ID" -n "weird-short-v2-work-pack" -D work_pack
+
+          for i in $(seq 1 20); do
+            echo "Downloading v2-frames-worker-$i..."
+            gh run download "$RUN_ID" -n "v2-frames-worker-$i" -D all_frames
+          done
+
+          # Flatten just in case any worker artifact extracted into a subdirectory
+          find all_frames -mindepth 2 -name 'frame_*.png' -exec mv -f {} all_frames/ \;
+
+          COUNT=$(ls -1 all_frames/frame_*.png | wc -l)
+          echo "Total reused frames: $COUNT"
+          test "$COUNT" -ge 900
+
+      - name: Assemble Final 1080x1920 MP4 with Captions & Audio
+        run: |
+          set -euo pipefail
+          cat << 'SRT' > captions.srt
+          1
+          00:00:00,000 --> 00:00:06,500
+          If your neighbor's dog starts billing you
+          for barking in your dreams,
+
+          2
+          00:00:06,500 --> 00:00:11,500
+          most people hide their toothbrush in the microwave—
+          BIG mistake. It unlocks the dog's final form.
+
+          3
+          00:00:11,500 --> 00:00:18,000
+          Instead, butter both knees, slap a soggy biscuit
+          on a passing scooter, and sprint sideways to a wedding hall!
+
+          4
+          00:00:18,000 --> 00:00:23,000
+          If the bride hands you a wet wrench,
+          you are now legally a ceiling fan.
+
+          5
+          00:00:23,000 --> 00:00:28,000
+          Aggressively debate a confused buffalo about Wi-Fi
+          while balancing cold soup on your left elbow.
+
+          6
+          00:00:28,000 --> 00:00:32,500
+          And just like that, your uncle's left slipper
+          owes the government FOUR MILLION DOLLARS.
+          SRT
+
+          ffmpeg -y \
+            -framerate ${{ inputs.fps }} \
+            -i all_frames/frame_%04d.png \
+            -i work_pack/audio/narration_fast.wav \
+            -vf "subtitles=captions.srt:force_style='FontName=DejaVu Sans,FontSize=15,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=55'" \
+            -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p \
+            -c:a aac -b:a 192k -ar 48000 -ac 2 \
+            -shortest -movflags +faststart \
+            weird_short_v2_threejs_final.mp4
+
+          ls -lh weird_short_v2_threejs_final.mp4
+
+      - name: Upload Final Video Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weird-short-v2-threejs-final-mp4
+          path: weird_short_v2_threejs_final.mp4
