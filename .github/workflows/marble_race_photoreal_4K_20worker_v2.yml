@@ -1,0 +1,1104 @@
+name: Photorealistic Real-Room Marble Race 4K 60fps (20 Workers, Poly Haven PBR + HDRI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_only:
+        description: "true = fast 16-frame 4K preview contact sheet | false = full 4K (2160x3840) 60fps race with ASMR audio"
+        type: boolean
+        default: true
+      race_seed:
+        description: "Random seed for marble physics (change for a completely new winner & race outcome)"
+        type: string
+        default: "2026"
+      duration_sec:
+        description: "Target race length in seconds (45 to 70)"
+        type: string
+        default: "56"
+      compression_codec:
+        description: "Final 4K size-only compression (h265 = smallest file with zero quality drop, h264 = max compatibility)"
+        type: choice
+        default: "h265"
+        options:
+          - "h265"
+          - "h264"
+
+jobs:
+  simulate:
+    name: 1. Run 240Hz 3D Marble Physics & Synthesize Real ASMR Audio
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js 20 & Python
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install NumPy & SciPy for Real Acoustic ASMR Synth
+        run: |
+          python3 -m pip install -q numpy scipy
+
+      - name: Simulate 3D Modular Track Physics (240Hz -> 60fps)
+        env:
+          SEED: ${{ inputs.race_seed }}
+          DUR: ${{ inputs.duration_sec }}
+        run: |
+          cat << 'SIM_EOF' > simulate.mjs
+          import fs from 'fs';
+
+          const seedNum = parseInt(process.env.SEED || '2026', 10) || 2026;
+          const targetDur = Math.max(40, Math.min(75, parseFloat(process.env.DUR || '56')));
+          const FPS = 60;
+          const SUB = 4; // 240 Hz physics
+          const DT = 1.0 / (FPS * SUB);
+          const R = 0.0115; // 23mm marble diameter
+
+          let _s = seedNum >>> 0;
+          function rand() {
+            _s |= 0; _s = (_s + 0x6D2B79F5) | 0;
+            let t = Math.imul(_s ^ (_s >>> 15), 1 | _s);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          }
+
+          const TRACK_W = 0.16;
+
+          function buildTrackLayout() {
+            const pegs = [];
+            const baffles = [];
+
+            // Deck 1 Plinko Pegs
+            for (let row = 0; row < 8; row++) {
+              const x = -0.58 + row * 0.052;
+              const cols = (row % 2 === 0) ? 4 : 3;
+              for (let c = 0; c < cols; c++) {
+                const zOff = (c - (cols - 1) / 2) * 0.036;
+                pegs.push({ deck: 1, x, z: 0.22 + zOff, r: 0.0045 });
+              }
+            }
+            // Deck 1 Scalloped Baffles
+            for (let i = 0; i < 6; i++) {
+              const x = -0.08 + i * 0.068;
+              const side = (i % 2 === 0) ? -1 : 1;
+              baffles.push({
+                deck: 1,
+                x1: x - 0.015, z1: 0.22 + side * (TRACK_W * 0.5),
+                x2: x + 0.025, z2: 0.22 - side * 0.018
+              });
+            }
+            // Deck 1 Second Peg Cluster
+            for (let row = 0; row < 6; row++) {
+              const x = 0.38 + row * 0.055;
+              const cols = (row % 2 === 0) ? 4 : 3;
+              for (let c = 0; c < cols; c++) {
+                const zOff = (c - (cols - 1) / 2) * 0.036;
+                pegs.push({ deck: 1, x, z: 0.22 + zOff, r: 0.0045 });
+              }
+            }
+
+            // Deck 2 Zig-zag Slalom
+            for (let i = 0; i < 7; i++) {
+              const x = 0.62 - i * 0.072;
+              const side = (i % 2 === 0) ? 1 : -1;
+              baffles.push({
+                deck: 2,
+                x1: x + 0.015, z1: 0.38 + side * (TRACK_W * 0.5),
+                x2: x - 0.022, z2: 0.38 - side * 0.022
+              });
+            }
+            // Deck 2 Plinko Pegs
+            for (let row = 0; row < 11; row++) {
+              const x = 0.08 - row * 0.056;
+              const cols = (row % 2 === 0) ? 4 : 3;
+              for (let c = 0; c < cols; c++) {
+                const zOff = (c - (cols - 1) / 2) * 0.036;
+                pegs.push({ deck: 2, x, z: 0.38 + zOff, r: 0.0045 });
+              }
+            }
+
+            // Deck 3 Wave Baffles
+            for (let i = 0; i < 6; i++) {
+              const x = -0.60 + i * 0.074;
+              const side = (i % 2 === 0) ? -1 : 1;
+              baffles.push({
+                deck: 3,
+                x1: x - 0.014, z1: 0.56 + side * (TRACK_W * 0.5),
+                x2: x + 0.024, z2: 0.56 - side * 0.020
+              });
+            }
+            // Final Plinko Gauntlet before Finish Chute
+            for (let row = 0; row < 8; row++) {
+              const x = -0.04 + row * 0.052;
+              const cols = (row % 2 === 0) ? 4 : 3;
+              for (let c = 0; c < cols; c++) {
+                const zOff = (c - (cols - 1) / 2) * 0.035;
+                pegs.push({ deck: 3, x, z: 0.56 + zOff, r: 0.0045 });
+              }
+            }
+
+            return { pegs, baffles };
+          }
+
+          const layout = buildTrackLayout();
+
+          function deckY(deck, x) {
+            if (deck === 1) return 1.24 - ((x - (-0.95)) / 1.80) * 0.30;
+            if (deck === 2) return 0.87 - ((0.85 - x) / 1.63) * 0.30;
+            if (deck === 3) return 0.43 - ((x - (-0.82)) / 1.56) * 0.29;
+            return 0.14;
+          }
+
+          const marbles = [
+            { name: 'Pink',  color: '#e8a8b8', x: -0.88, y: 1.24, z: 0.165, vx: 0, vy: 0, vz: 0, deck: 1, state: 'gate', funnelT: 0, finishOrder: 0, rx: 0, rz: 0 },
+            { name: 'Green', color: '#2b5e3b', x: -0.88, y: 1.24, z: 0.202, vx: 0, vy: 0, vz: 0, deck: 1, state: 'gate', funnelT: 0, finishOrder: 0, rx: 0, rz: 0 },
+            { name: 'Red',   color: '#b81d3a', x: -0.88, y: 1.24, z: 0.238, vx: 0, vy: 0, vz: 0, deck: 1, state: 'gate', funnelT: 0, finishOrder: 0, rx: 0, rz: 0 },
+            { name: 'Blue',  color: '#1754b8', x: -0.88, y: 1.24, z: 0.275, vx: 0, vy: 0, vz: 0, deck: 1, state: 'gate', funnelT: 0, finishOrder: 0, rx: 0, rz: 0 },
+          ];
+          for (const m of marbles) m.y = deckY(1, m.x) + R;
+
+          const events = [];
+          const frames = [];
+          let finishedCount = 0;
+          const GATE_OPEN_T = 3.2;
+
+          function collideSegmentXZ(m, x1, z1, x2, z2, restitution = 0.58) {
+            const dx = x2 - x1, dz = z2 - z1;
+            const len2 = dx * dx + dz * dz;
+            if (len2 < 1e-8) return 0;
+            let t = ((m.x - x1) * dx + (m.z - z1) * dz) / len2;
+            t = Math.max(0, Math.min(1, t));
+            const cx = x1 + t * dx, cz = z1 + t * dz;
+            const nx = m.x - cx, nz = m.z - cz;
+            const dist = Math.hypot(nx, nz);
+            const minD = R + 0.004;
+            if (dist < minD && dist > 1e-6) {
+              const ux = nx / dist, uz = nz / dist;
+              m.x += ux * (minD - dist);
+              m.z += uz * (minD - dist);
+              const vn = m.vx * ux + m.vz * uz;
+              if (vn < 0) {
+                m.vx -= (1 + restitution) * vn * ux;
+                m.vz -= (1 + restitution) * vn * uz;
+                return -vn;
+              }
+            }
+            return 0;
+          }
+
+          const maxFrames = Math.ceil(targetDur * FPS);
+          let camX = -0.82, camY = 1.48, camZ = 0.62;
+          let tgtX = -0.84, tgtY = 1.23, tgtZ = 0.22;
+
+          for (let f = 0; f < maxFrames; f++) {
+            const frameT = f / FPS;
+
+            for (let s = 0; s < SUB; s++) {
+              const t = frameT + s * DT;
+
+              for (let i = 0; i < marbles.length; i++) {
+                const m = marbles[i];
+
+                if (m.state === 'gate') {
+                  if (t >= GATE_OPEN_T) {
+                    m.state = 'roll';
+                    m.vx = 0.05 + rand() * 0.04;
+                    m.vz = (rand() - 0.5) * 0.025;
+                    if (i === 0) events.push({ t, type: 'button', amp: 1.0 });
+                  }
+                  continue;
+                }
+
+                if (m.state === 'finished') continue;
+
+                if (m.state === 'funnel1') {
+                  const fx = -0.88, fz = 0.38;
+                  const dx = m.x - fx, dz = m.z - fz;
+                  const dist = Math.hypot(dx, dz) + 1e-6;
+                  const pull = 1.55;
+                  m.vx += (-dx / dist) * pull * DT;
+                  m.vz += (-dz / dist) * pull * DT;
+                  if (dist > 0.112 - R) {
+                    const ux = dx / dist, uz = dz / dist;
+                    m.x = fx + ux * (0.112 - R);
+                    m.z = fz + uz * (0.112 - R);
+                    const vn = m.vx * ux + m.vz * uz;
+                    if (vn > 0) { m.vx -= 1.4 * vn * ux; m.vz -= 1.4 * vn * uz; }
+                  }
+                  m.vx *= (1 - 0.35 * DT);
+                  m.vz *= (1 - 0.35 * DT);
+                  m.x += m.vx * DT;
+                  m.z += m.vz * DT;
+                  m.y = 0.51 + Math.min(0.06, dist * 0.52) + R;
+                  m.funnelT += DT;
+
+                  if (dist < 0.021 || m.funnelT > 4.2) {
+                    m.state = 'drop_to_3';
+                    m.vx = 0.14 + rand() * 0.06;
+                    m.vz = 0.18 + (rand() - 0.5) * 0.04;
+                    m.vy = -0.15;
+                    events.push({ t, type: 'funnel_drop', amp: 0.85 });
+                  }
+                  continue;
+                }
+
+                if (m.state === 'drop_to_3') {
+                  m.vy -= 9.81 * DT;
+                  m.x += m.vx * DT; m.y += m.vy * DT; m.z += m.vz * DT;
+                  const floorY = deckY(3, m.x) + R;
+                  if (m.y <= floorY) {
+                    m.y = floorY; m.vy = 0; m.deck = 3;
+                    m.z = Math.max(0.56 - TRACK_W * 0.42, Math.min(0.56 + TRACK_W * 0.42, m.z));
+                    m.state = 'roll';
+                    events.push({ t, type: 'peg', amp: 0.75 });
+                  }
+                  continue;
+                }
+
+                if (m.state === 'drop_to_2') {
+                  m.vy -= 9.81 * DT;
+                  m.x += m.vx * DT; m.y += m.vy * DT; m.z += m.vz * DT;
+                  const floorY = deckY(2, m.x) + R;
+                  if (m.y <= floorY) {
+                    m.y = floorY; m.vy = 0; m.deck = 2;
+                    m.z = 0.38 + (rand() - 0.5) * 0.05;
+                    m.vx = -0.18 - rand() * 0.05;
+                    m.vz = (rand() - 0.5) * 0.06;
+                    m.state = 'roll';
+                    events.push({ t, type: 'peg', amp: 0.7 });
+                  }
+                  continue;
+                }
+
+                const slopeAcc = (m.deck === 2) ? -1.45 : 1.45;
+                m.vx += slopeAcc * DT;
+                m.vx *= (1 - 0.95 * DT);
+                m.vz *= (1 - 1.15 * DT);
+                const spd = Math.hypot(m.vx, m.vz);
+                if (spd > 0.48) { m.vx *= 0.48 / spd; m.vz *= 0.48 / spd; }
+
+                m.x += m.vx * DT; m.z += m.vz * DT;
+                m.rx += m.vz * DT / R; m.rz -= m.vx * DT / R;
+
+                const zCenter = m.deck === 1 ? 0.22 : (m.deck === 2 ? 0.38 : 0.56);
+                let halfW = TRACK_W * 0.5 - R;
+                if (m.deck === 3 && m.x > 0.44) {
+                  const u = Math.min(1, (m.x - 0.44) / 0.10);
+                  halfW = (TRACK_W * 0.5 - R) * (1 - u) + 0.002 * u;
+                }
+
+                if (m.z < zCenter - halfW) {
+                  m.z = zCenter - halfW;
+                  const imp = Math.abs(m.vz);
+                  m.vz = Math.abs(m.vz) * 0.55;
+                  if (imp > 0.07) events.push({ t, type: 'wall', amp: Math.min(1, imp * 2.2) });
+                } else if (m.z > zCenter + halfW) {
+                  m.z = zCenter + halfW;
+                  const imp = Math.abs(m.vz);
+                  m.vz = -Math.abs(m.vz) * 0.55;
+                  if (imp > 0.07) events.push({ t, type: 'wall', amp: Math.min(1, imp * 2.2) });
+                }
+
+                for (const p of layout.pegs) {
+                  if (p.deck !== m.deck) continue;
+                  const dx = m.x - p.x, dz = m.z - p.z;
+                  const dist = Math.hypot(dx, dz);
+                  const minD = R + p.r;
+                  if (dist < minD && dist > 1e-6) {
+                    const ux = dx / dist, uz = dz / dist;
+                    m.x += ux * (minD - dist); m.z += uz * (minD - dist);
+                    const vn = m.vx * ux + m.vz * uz;
+                    if (vn < 0) {
+                      m.vx -= 1.62 * vn * ux; m.vz -= 1.62 * vn * uz;
+                      m.vz += (rand() - 0.5) * 0.03;
+                      if (-vn > 0.05) events.push({ t, type: 'peg', amp: Math.min(1, -vn * 2.6) });
+                    }
+                  }
+                }
+
+                for (const b of layout.baffles) {
+                  if (b.deck !== m.deck) continue;
+                  const imp = collideSegmentXZ(m, b.x1, b.z1, b.x2, b.z2, 0.55);
+                  if (imp > 0.06) events.push({ t, type: 'wall', amp: Math.min(1, imp * 2.0) });
+                }
+
+                m.y = deckY(m.deck, m.x) + R;
+
+                if (m.deck === 1 && m.x >= 0.84) {
+                  m.state = 'drop_to_2'; m.vx = -0.05; m.vz = 0.28; m.vy = -0.08;
+                } else if (m.deck === 2 && m.x <= -0.77) {
+                  m.state = 'funnel1'; m.funnelT = 0;
+                  const side = m.z >= 0.38 ? 1 : -1;
+                  m.vx = -0.22 - rand() * 0.14;
+                  m.vz = side * (0.28 + rand() * 0.16);
+                  events.push({ t, type: 'funnel_enter', amp: 0.7 });
+                } else if (m.deck === 3) {
+                  const stopX = 0.72 - finishedCount * (R * 2.08);
+                  if (m.x >= stopX) {
+                    m.x = stopX; m.z = 0.56; m.y = deckY(3, m.x) + R;
+                    m.vx = 0; m.vy = 0; m.vz = 0;
+                    m.state = 'finished'; finishedCount++; m.finishOrder = finishedCount;
+                    events.push({ t, type: 'finish_clack', amp: 1.0 });
+                  }
+                }
+              }
+
+              for (let i = 0; i < marbles.length; i++) {
+                for (let j = i + 1; j < marbles.length; j++) {
+                  const a = marbles[i], b = marbles[j];
+                  if (a.state === 'gate' || b.state === 'gate') continue;
+                  const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                  const dist = Math.hypot(dx, dy, dz);
+                  const minD = 2 * R;
+                  if (dist < minD && dist > 1e-6) {
+                    const ux = dx / dist, uz = dz / dist;
+                    const pen = (minD - dist) * 0.5;
+                    if (a.state !== 'finished') { a.x -= ux * pen; a.z -= uz * pen; }
+                    if (b.state !== 'finished') { b.x += ux * pen; b.z += uz * pen; }
+                    const vn = (b.vx - a.vx) * ux + (b.vz - a.vz) * uz;
+                    if (vn < 0) {
+                      const imp = -1.75 * vn * 0.5;
+                      if (a.state !== 'finished') { a.vx -= imp * ux; a.vz -= imp * uz; }
+                      if (b.state !== 'finished') { b.vx += imp * ux; b.vz += imp * uz; }
+                      if (-vn > 0.04) events.push({ t, type: 'marble_hit', amp: Math.min(1, -vn * 3.0) });
+                    }
+                  }
+                }
+              }
+            }
+
+            let active = marbles.filter(m => m.state !== 'finished');
+            if (active.length === 0) active = marbles;
+            let lead = active[0];
+            for (const m of active) {
+              const progM = m.deck * 10 + (m.deck === 2 ? -m.x : m.x);
+              const progL = lead.deck * 10 + (lead.deck === 2 ? -lead.x : lead.x);
+              if (progM > progL) lead = m;
+            }
+            const avgX = active.reduce((s, m) => s + m.x, 0) / active.length;
+            const avgY = active.reduce((s, m) => s + m.y, 0) / active.length;
+            const avgZ = active.reduce((s, m) => s + m.z, 0) / active.length;
+
+            let desTgtX = lead.x * 0.65 + avgX * 0.35;
+            let desTgtY = lead.y * 0.65 + avgY * 0.35;
+            let desTgtZ = lead.z * 0.65 + avgZ * 0.35;
+            let desCamX = desTgtX + (lead.deck === 2 ? -0.14 : 0.14);
+            let desCamY = desTgtY + 0.32;
+            let desCamZ = desTgtZ + 0.44;
+
+            if (frameT < 3.0) {
+              desTgtX = -0.84; desTgtY = 1.22; desTgtZ = 0.22;
+              desCamX = -0.80; desCamY = 1.46; desCamZ = 0.56;
+            } else if (finishedCount === 4) {
+              desTgtX = 0.62; desTgtY = 0.16; desTgtZ = 0.56;
+              desCamX = 0.72; desCamY = 0.46; desCamZ = 0.90;
+            }
+
+            const lerp = 0.055;
+            camX += (desCamX - camX) * lerp;
+            camY += (desCamY - camY) * lerp;
+            camZ += (desCamZ - camZ) * lerp;
+            tgtX += (desTgtX - tgtX) * lerp;
+            tgtY += (desTgtY - tgtY) * lerp;
+            tgtZ += (desTgtZ - tgtZ) * lerp;
+
+            const swayX = Math.sin(frameT * 1.1) * 0.0045 + Math.cos(frameT * 2.3) * 0.002;
+            const swayY = Math.cos(frameT * 0.9) * 0.0035;
+            const totalSpeed = marbles.reduce((s, m) => s + Math.hypot(m.vx, m.vz), 0);
+
+            frames.push({
+              t: +frameT.toFixed(4),
+              gateOpen: frameT >= GATE_OPEN_T ? Math.min(1, (frameT - GATE_OPEN_T) * 6.0) : 0,
+              btnPress: (frameT >= GATE_OPEN_T - 0.15 && frameT <= GATE_OPEN_T + 0.35) ? 1 : 0,
+              showHook: frameT < 4.2,
+              cam: [+(camX + swayX).toFixed(4), +(camY + swayY).toFixed(4), +camZ.toFixed(4)],
+              tgt: [+tgtX.toFixed(4), +tgtY.toFixed(4), +tgtZ.toFixed(4)],
+              speedSum: +totalSpeed.toFixed(3),
+              marbles: marbles.map(m => [
+                +m.x.toFixed(4), +m.y.toFixed(4), +m.z.toFixed(4),
+                +m.rx.toFixed(3), +m.rz.toFixed(3)
+              ])
+            });
+
+            if (finishedCount === 4) {
+              if (!globalThis.__finFrame) globalThis.__finFrame = f;
+              if (f - globalThis.__finFrame > Math.round(3.5 * FPS)) break;
+            }
+          }
+
+          const winner = marbles.slice().sort((a, b) => (a.finishOrder || 99) - (b.finishOrder || 99))[0];
+          console.log(`Simulation complete: ${frames.length} frames (${(frames.length/FPS).toFixed(2)}s), Winner: ${winner.name}, Events: ${events.length}`);
+
+          fs.writeFileSync('race_sim.json', JSON.stringify({
+            fps: FPS, radius: R, trackW: TRACK_W, winner: winner.name, layout, events, frames
+          }));
+          SIM_EOF
+          node simulate.mjs
+          ls -lh race_sim.json
+
+      - name: Synthesize Frame-Exact Real Acoustic ASMR Audio (audio_asmr.wav)
+        run: |
+          cat << 'AUD_EOF' > gen_audio.py
+          import json, numpy as np
+          from scipy.io import wavfile
+          from scipy.signal import butter, lfilter
+
+          with open("race_sim.json") as f:
+              sim = json.load(f)
+
+          sr = 44100
+          fps = sim["fps"]
+          n_frames = len(sim["frames"])
+          dur = n_frames / fps
+          N = int(dur * sr) + sr // 2
+          L = np.zeros(N, dtype=np.float32)
+          R = np.zeros(N, dtype=np.float32)
+          rng = np.random.default_rng(42)
+
+          white = rng.standard_normal(N).astype(np.float32)
+          b, a = butter(3, [260 / (sr/2), 1850 / (sr/2)], btype='band')
+          rumble_base = lfilter(b, a, white)
+          speed_env = np.zeros(N, dtype=np.float32)
+          for fi, fr in enumerate(sim["frames"]):
+              i0 = int(fi * sr / fps)
+              i1 = min(N, int((fi + 1) * sr / fps))
+              speed_env[i0:i1] = min(1.0, fr["speedSum"] * 0.55)
+          b_lp, a_lp = butter(2, 12.0 / (sr/2), btype='low')
+          speed_env = np.clip(lfilter(b_lp, a_lp, speed_env), 0, 1)
+          L += rumble_base * speed_env * 0.14
+          R += np.roll(rumble_base, 14) * speed_env * 0.14
+
+          def add_imp(t_sec, wav, amp, pan=0.0):
+              idx = int(t_sec * sr)
+              if idx < 0 or idx >= N:
+                  return
+              end = min(N, idx + len(wav))
+              seg = wav[:end - idx] * amp
+              L[idx:end] += seg * np.sqrt(0.5 * (1.0 - pan))
+              R[idx:end] += seg * np.sqrt(0.5 * (1.0 + pan))
+
+          t_short = np.arange(int(0.045 * sr)) / sr
+          for ev in sim["events"]:
+              et, amp, tp = ev["t"], float(ev.get("amp", 0.6)), ev["type"]
+              pan = float(rng.uniform(-0.35, 0.35))
+              if tp == "button":
+                  w = np.sin(2*np.pi*420.0*t_short)*np.exp(-t_short*95) + 0.6*rng.standard_normal(len(t_short))*np.exp(-t_short*180)
+                  add_imp(et, w, 0.55, 0.0)
+              elif tp == "peg":
+                  f1, f2 = rng.uniform(1150, 1650), rng.uniform(2400, 3200)
+                  w = 0.65*np.sin(2*np.pi*f1*t_short)*np.exp(-t_short*135) + 0.40*np.sin(2*np.pi*f2*t_short)*np.exp(-t_short*190) + 0.35*rng.standard_normal(len(t_short))*np.exp(-t_short*240)
+                  add_imp(et, w, 0.24 * amp, pan)
+              elif tp == "wall":
+                  f1 = rng.uniform(720, 1050)
+                  w = 0.7*np.sin(2*np.pi*f1*t_short)*np.exp(-t_short*110) + 0.3*rng.standard_normal(len(t_short))*np.exp(-t_short*200)
+                  add_imp(et, w, 0.16 * amp, pan)
+              elif tp == "marble_hit":
+                  f1, f2 = rng.uniform(3100, 3900), rng.uniform(5400, 6800)
+                  w = 0.6*np.sin(2*np.pi*f1*t_short)*np.exp(-t_short*160) + 0.45*np.sin(2*np.pi*f2*t_short)*np.exp(-t_short*210)
+                  add_imp(et, w, 0.32 * amp, pan)
+              elif tp == "funnel_drop":
+                  w = np.sin(2*np.pi*580.0*t_short)*np.exp(-t_short*70)
+                  add_imp(et, w, 0.30 * amp, pan)
+              elif tp == "finish_clack":
+                  w = 0.75*np.sin(2*np.pi*2900.0*t_short)*np.exp(-t_short*120) + 0.50*np.sin(2*np.pi*4600.0*t_short)*np.exp(-t_short*160)
+                  add_imp(et, w, 0.48, 0.0)
+
+          L += np.roll(R, int(0.014 * sr)) * 0.14
+          R += np.roll(L, int(0.019 * sr)) * 0.14
+
+          stereo = np.stack([L, R], axis=1)
+          peak = np.max(np.abs(stereo)) + 1e-6
+          stereo = np.tanh(stereo / max(peak, 0.85) * 1.15) * 0.88
+          wavfile.write("audio_asmr.wav", sr, (stereo * 32767).astype(np.int16))
+          print("Synthesized audio_asmr.wav:", dur, "sec")
+          AUD_EOF
+          python3 gen_audio.py
+          ls -lh audio_asmr.wav
+
+      - name: Upload Physics & ASMR Audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: race-sim-data
+          path: |
+            race_sim.json
+            audio_asmr.wav
+          retention-days: 2
+
+  render:
+    name: 2. 4K Photoreal WebGL2 Worker ${{ matrix.worker }}
+    needs: simulate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download Physics Data
+        uses: actions/download-artifact@v4
+        with:
+          name: race-sim-data
+          path: .
+
+      - name: Download Real Poly Haven CC0 HDRI & 2K PBR Textures (Hardwood Oak + Painted Wall)
+        run: |
+          cat << 'PH_EOF' > fetch_polyhaven.py
+          import os, json, urllib.request
+
+          os.makedirs("tex", exist_ok=True)
+          UA = {"User-Agent": "MarbleRace4K/1.0"}
+
+          def get_json(url):
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode())
+
+          def dl(url, out):
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=60) as r, open(out, "wb") as f:
+                  f.write(r.read())
+              print("Downloaded:", out, os.path.getsize(out))
+
+          def pick_map(meta, keys, res="2k", fmt="jpg"):
+              for k in keys:
+                  if k in meta and res in meta[k] and fmt in meta[k][res]:
+                      return meta[k][res][fmt]["url"]
+              return None
+
+          # 1. Indoor sunlit loft room HDRI
+          hdri_meta = get_json("https://api.polyhaven.com/files/photo_studio_loft_hall")
+          dl(hdri_meta["hdri"]["2k"]["hdr"]["url"], "tex/room.hdr")
+
+          # 2. Real Oak Hardwood Floor (laminate_floor_02)
+          wood_meta = get_json("https://api.polyhaven.com/files/laminate_floor_02")
+          dl(pick_map(wood_meta, ["Diffuse", "diff"]), "tex/wood_diff.jpg")
+          dl(pick_map(wood_meta, ["nor_gl", "Normal"]), "tex/wood_nor.jpg")
+          w_rough = pick_map(wood_meta, ["Rough", "rough", "arm"])
+          if w_rough:
+              dl(w_rough, "tex/wood_rough.jpg")
+
+          # 3. Real Interior Painted Plaster Wall
+          wall_meta = get_json("https://api.polyhaven.com/files/painted_plaster_wall")
+          dl(pick_map(wall_meta, ["nor_gl", "Normal"]), "tex/wall_nor.jpg")
+          PH_EOF
+          python3 fetch_polyhaven.py
+          ls -lh tex/
+
+      - name: Install Playwright Chromium & FFmpeg
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+
+      - name: Write Photorealistic Real-Room Three.js WebGL2 Renderer (scene.html + render_worker.mjs)
+        run: |
+          cat << 'HTML_EOF' > scene.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <style>html, body { margin: 0; padding: 0; overflow: hidden; background: #000; } canvas { display: block; }</style>
+            <script type="importmap">
+            {
+              "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+              }
+            }
+            </script>
+          </head>
+          <body>
+          <script type="module">
+          import * as THREE from 'three';
+          import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+          const params = new URLSearchParams(location.search);
+          const W = parseInt(params.get('w') || '2160', 10);
+          const H = parseInt(params.get('h') || '3840', 10);
+
+          const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+          renderer.setSize(W, H, false);
+          renderer.setPixelRatio(1);
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.04;
+          renderer.shadowMap.enabled = true;
+          renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+          document.body.appendChild(renderer.domElement);
+
+          const scene = new THREE.Scene();
+          scene.background = new THREE.Color(0xefeae1);
+          const camera = new THREE.PerspectiveCamera(42, W / H, 0.02, 25);
+
+          const rgbe = new RGBELoader();
+          const hdrTex = await rgbe.loadAsync('/tex/room.hdr');
+          hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+          scene.environment = hdrTex;
+          scene.environmentIntensity = 1.15;
+
+          const texLoader = new THREE.TextureLoader();
+          async function loadRep(path, rx, ry, isSRGB = false) {
+            try {
+              const t = await texLoader.loadAsync(path);
+              t.wrapS = t.wrapT = THREE.RepeatWrapping;
+              t.repeat.set(rx, ry);
+              if (isSRGB) t.colorSpace = THREE.SRGBColorSpace;
+              return t;
+            } catch {
+              return null;
+            }
+          }
+
+          const keyLight = new THREE.DirectionalLight(0xfff5e6, 2.35);
+          keyLight.position.set(1.6, 2.8, 2.2);
+          keyLight.castShadow = true;
+          keyLight.shadow.mapSize.set(4096, 4096);
+          keyLight.shadow.camera.near = 0.2;
+          keyLight.shadow.camera.far = 8.0;
+          const d = 1.65;
+          keyLight.shadow.camera.left = -d; keyLight.shadow.camera.right = d;
+          keyLight.shadow.camera.top = d; keyLight.shadow.camera.bottom = -d;
+          keyLight.shadow.bias = -0.00035;
+          keyLight.shadow.normalBias = 0.004;
+          scene.add(keyLight);
+
+          const fillLight = new THREE.DirectionalLight(0xddeaff, 0.65);
+          fillLight.position.set(-1.8, 1.9, 1.5);
+          scene.add(fillLight);
+          scene.add(new THREE.HemisphereLight(0xfaf6ef, 0x7c5c3e, 0.52));
+
+          function makePLABump() {
+            const c = document.createElement('canvas');
+            c.width = 256; c.height = 256;
+            const ctx = c.getContext('2d');
+            for (let y = 0; y < 256; y++) {
+              const v = 128 + Math.sin(y * 1.45) * 18 + (Math.random() - 0.5) * 10;
+              ctx.fillStyle = `rgb(${v},${v},${v})`;
+              ctx.fillRect(0, y, 256, 1);
+            }
+            const t = new THREE.CanvasTexture(c);
+            t.wrapS = t.wrapT = THREE.RepeatWrapping;
+            t.repeat.set(14, 14);
+            return t;
+          }
+
+          const [woodDiff, woodNor, woodRough, wallNor] = await Promise.all([
+            loadRep('/tex/wood_diff.jpg', 3.5, 3.5, true),
+            loadRep('/tex/wood_nor.jpg', 3.5, 3.5),
+            loadRep('/tex/wood_rough.jpg', 3.5, 3.5),
+            loadRep('/tex/wall_nor.jpg', 4, 3)
+          ]);
+
+          const floorMat = new THREE.MeshStandardMaterial({
+            map: woodDiff,
+            normalMap: woodNor,
+            normalScale: new THREE.Vector2(0.75, 0.75),
+            roughnessMap: woodRough,
+            roughness: 0.44,
+            metalness: 0.02
+          });
+          const floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), floorMat);
+          floor.rotation.x = -Math.PI / 2;
+          floor.receiveShadow = true;
+          scene.add(floor);
+
+          const wallMat = new THREE.MeshStandardMaterial({
+            color: 0xf4f0e8,
+            normalMap: wallNor,
+            normalScale: new THREE.Vector2(0.22, 0.22),
+            roughness: 0.88,
+            metalness: 0.0
+          });
+          const backWall = new THREE.Mesh(new THREE.PlaneGeometry(8, 4), wallMat);
+          backWall.position.set(0, 2, 0);
+          backWall.receiveShadow = true;
+          scene.add(backWall);
+
+          const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(6, 4), wallMat);
+          leftWall.rotation.y = Math.PI / 2;
+          leftWall.position.set(-1.32, 2, 3);
+          leftWall.receiveShadow = true;
+          scene.add(leftWall);
+
+          const trimMat = new THREE.MeshStandardMaterial({ color: 0xfaf8f5, roughness: 0.35 });
+          const baseboard = new THREE.Mesh(new THREE.BoxGeometry(8, 0.13, 0.018), trimMat);
+          baseboard.position.set(0, 0.065, 0.009);
+          baseboard.receiveShadow = true;
+          scene.add(baseboard);
+
+          const plaMat = new THREE.MeshStandardMaterial({
+            color: 0x877364,
+            bumpMap: makePLABump(),
+            bumpScale: 0.0009,
+            roughness: 0.68,
+            metalness: 0.04
+          });
+          const pvcMat = new THREE.MeshStandardMaterial({ color: 0xf2f0ec, roughness: 0.38 });
+
+          const sim = await (await fetch('/race_sim.json')).json();
+          const W_TRK = sim.trackW;
+
+          function deckY(deck, x) {
+            if (deck === 1) return 1.24 - ((x + 0.95) / 1.80) * 0.30;
+            if (deck === 2) return 0.87 - ((0.85 - x) / 1.63) * 0.30;
+            return 0.43 - ((x + 0.82) / 1.56) * 0.29;
+          }
+
+          function addSlopedDeck(deck, x0, x1, zCenter) {
+            const y0 = deckY(deck, x0), y1 = deckY(deck, x1);
+            const len = Math.hypot(x1 - x0, y1 - y0);
+            const ang = Math.atan2(y1 - y0, x1 - x0);
+            const grp = new THREE.Group();
+            grp.position.set((x0 + x1) / 2, (y0 + y1) / 2, zCenter);
+            grp.rotation.z = ang;
+
+            const bed = new THREE.Mesh(new THREE.BoxGeometry(len, 0.016, W_TRK + 0.016), plaMat);
+            bed.position.y = -0.008;
+            bed.castShadow = true; bed.receiveShadow = true;
+            grp.add(bed);
+
+            for (const s of [-1, 1]) {
+              const rail = new THREE.Mesh(new THREE.BoxGeometry(len, 0.028, 0.008), plaMat);
+              rail.position.set(0, 0.012, s * (W_TRK / 2 + 0.004));
+              rail.castShadow = true; rail.receiveShadow = true;
+              grp.add(rail);
+            }
+            scene.add(grp);
+
+            for (const lx of [x0 + 0.12, (x0 + x1) / 2, x1 - 0.12]) {
+              const ly = deckY(deck, lx);
+              const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, ly, 16), pvcMat);
+              leg.position.set(lx, ly / 2, zCenter - 0.03);
+              leg.castShadow = true; leg.receiveShadow = true;
+              scene.add(leg);
+            }
+          }
+
+          addSlopedDeck(1, -0.96, 0.86, 0.22);
+          addSlopedDeck(2, -0.78, 0.86, 0.38);
+          addSlopedDeck(3, -0.82, 0.76, 0.56);
+
+          const funnelRim = new THREE.Mesh(new THREE.CylinderGeometry(0.118, 0.118, 0.035, 48, 1, true), plaMat);
+          funnelRim.position.set(-0.88, 0.585, 0.38);
+          funnelRim.material.side = THREE.DoubleSide;
+          funnelRim.castShadow = true; funnelRim.receiveShadow = true;
+          scene.add(funnelRim);
+
+          const funnelCone = new THREE.Mesh(new THREE.ConeGeometry(0.118, 0.07, 48, 1, true), plaMat);
+          funnelCone.rotation.x = Math.PI;
+          funnelCone.position.set(-0.88, 0.538, 0.38);
+          funnelCone.receiveShadow = true;
+          scene.add(funnelCone);
+
+          const funnelHole = new THREE.Mesh(new THREE.CircleGeometry(0.021, 24), new THREE.MeshBasicMaterial({ color: 0x161210 }));
+          funnelHole.rotation.x = -Math.PI / 2;
+          funnelHole.position.set(-0.88, 0.512, 0.38);
+          scene.add(funnelHole);
+
+          const pegGeo = new THREE.CylinderGeometry(0.0045, 0.0048, 0.022, 14);
+          for (const p of sim.layout.pegs) {
+            const m = new THREE.Mesh(pegGeo, plaMat);
+            m.position.set(p.x, deckY(p.deck, p.x) + 0.010, p.z);
+            m.castShadow = true; m.receiveShadow = true;
+            scene.add(m);
+          }
+
+          for (const b of sim.layout.baffles) {
+            const len = Math.hypot(b.x2 - b.x1, b.z2 - b.z1);
+            const ang = Math.atan2(-(b.z2 - b.z1), b.x2 - b.x1);
+            const bm = new THREE.Mesh(new THREE.BoxGeometry(len, 0.022, 0.0075), plaMat);
+            const mx = (b.x1 + b.x2) / 2, mz = (b.z1 + b.z2) / 2;
+            bm.position.set(mx, deckY(b.deck, mx) + 0.010, mz);
+            bm.rotation.y = ang;
+            bm.castShadow = true; bm.receiveShadow = true;
+            scene.add(bm);
+          }
+
+          const btnBase = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.022, 0.14), plaMat);
+          btnBase.position.set(-0.92, 1.20, 0.38);
+          btnBase.castShadow = true; btnBase.receiveShadow = true;
+          scene.add(btnBase);
+
+          function makeStartTex() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#b91c1c'; ctx.fillRect(0, 0, 512, 512);
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 118px sans-serif';
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText('START', 256, 256);
+            const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+            return t;
+          }
+          const startBtn = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.056, 0.060, 0.026, 36),
+            new THREE.MeshPhysicalMaterial({ map: makeStartTex(), roughness: 0.22, clearcoat: 0.8 })
+          );
+          startBtn.position.set(-0.92, 1.224, 0.38);
+          startBtn.castShadow = true;
+          scene.add(startBtn);
+
+          const gateBar = new THREE.Mesh(new THREE.BoxGeometry(0.009, 0.022, W_TRK + 0.02), plaMat);
+          gateBar.position.set(-0.855, deckY(1, -0.855) + 0.012, 0.22);
+          gateBar.castShadow = true;
+          scene.add(gateBar);
+
+          function makeFinishTex() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#877364'; ctx.fillRect(0, 0, 512, 512);
+            ctx.fillStyle = '#f2ede6'; ctx.font = 'bold 42px sans-serif'; ctx.textAlign = 'center';
+            ctx.fillText('FINISH', 256, 86);
+            ctx.fillStyle = '#991b1b'; ctx.fillRect(116, 390, 280, 68);
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 34px sans-serif';
+            ctx.fillText('▶ SUBSCRIBE', 256, 435);
+            const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+            return t;
+          }
+          const finishPlate = new THREE.Mesh(
+            new THREE.PlaneGeometry(0.22, 0.16),
+            new THREE.MeshStandardMaterial({ map: makeFinishTex(), roughness: 0.68 })
+          );
+          finishPlate.rotation.x = -Math.PI / 2;
+          finishPlate.rotation.z = -Math.PI / 2;
+          finishPlate.position.set(0.64, deckY(3, 0.64) + 0.001, 0.56);
+          finishPlate.receiveShadow = true;
+          scene.add(finishPlate);
+
+          const marbleSpecs = [
+            { color: 0xeeb4c2, metalness: 0.62, roughness: 0.11 },
+            { color: 0x225a34, metalness: 0.78, roughness: 0.09 },
+            { color: 0xc2183a, metalness: 0.78, roughness: 0.09 },
+            { color: 0x1055c9, metalness: 0.80, roughness: 0.08 },
+          ];
+
+          function makeContactShadowTex() {
+            const c = document.createElement('canvas'); c.width = 128; c.height = 128;
+            const ctx = c.getContext('2d');
+            const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 60);
+            g.addColorStop(0.0, 'rgba(20,15,10,0.68)');
+            g.addColorStop(0.55, 'rgba(20,15,10,0.22)');
+            g.addColorStop(1.0, 'rgba(20,15,10,0.0)');
+            ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
+            return new THREE.CanvasTexture(c);
+          }
+          const contactTex = makeContactShadowTex();
+
+          const marbleMeshes = [];
+          const shadowDiscs = [];
+          const sphereGeo = new THREE.SphereGeometry(sim.radius, 48, 36);
+          const discGeo = new THREE.PlaneGeometry(sim.radius * 2.8, sim.radius * 2.8);
+
+          for (const sp of marbleSpecs) {
+            const mat = new THREE.MeshPhysicalMaterial({
+              color: sp.color,
+              metalness: sp.metalness,
+              roughness: sp.roughness,
+              clearcoat: 1.0,
+              clearcoatRoughness: 0.04,
+              envMapIntensity: 1.85
+            });
+            const m = new THREE.Mesh(sphereGeo, mat);
+            m.castShadow = true;
+            scene.add(m);
+            marbleMeshes.push(m);
+
+            const sd = new THREE.Mesh(
+              discGeo,
+              new THREE.MeshBasicMaterial({ map: contactTex, transparent: true, depthWrite: false })
+            );
+            sd.rotation.x = -Math.PI / 2;
+            scene.add(sd);
+            shadowDiscs.push(sd);
+          }
+
+          window.__renderFrame = function(idx) {
+            const fr = sim.frames[idx];
+            for (let i = 0; i < 4; i++) {
+              const [x, y, z, rx, rz] = fr.marbles[i];
+              marbleMeshes[i].position.set(x, y, z);
+              marbleMeshes[i].rotation.set(rx, 0, rz);
+              shadowDiscs[i].position.set(x, y - sim.radius + 0.0012, z);
+            }
+            gateBar.position.y = deckY(1, -0.855) + 0.012 + fr.gateOpen * 0.045;
+            startBtn.position.y = 1.224 - fr.btnPress * 0.010;
+            camera.position.set(fr.cam[0], fr.cam[1], fr.cam[2]);
+            camera.lookAt(fr.tgt[0], fr.tgt[1], fr.tgt[2]);
+            renderer.render(scene, camera);
+            return renderer.domElement.toDataURL('image/jpeg', 0.94);
+          };
+
+          window.__ready = true;
+          </script>
+          </body>
+          </html>
+          HTML_EOF
+
+          cat << 'WRK_EOF' > render_worker.mjs
+          import fs from 'fs';
+          import path from 'path';
+          import http from 'http';
+          import { spawnSync } from 'child_process';
+          import { chromium } from 'playwright';
+
+          const WID = parseInt(process.env.WORKER_ID, 10);
+          const TOTAL = parseInt(process.env.TOTAL_WORKERS, 10);
+          const PREVIEW = process.env.PREVIEW_ONLY === 'true';
+          const W = 2160, H = 3840;
+
+          const sim = JSON.parse(fs.readFileSync('race_sim.json', 'utf8'));
+          const N = sim.frames.length;
+
+          const server = http.createServer((req, res) => {
+            const u = req.url.split('?')[0];
+            const fp = path.join(process.cwd(), u === '/' ? 'scene.html' : u);
+            if (!fs.existsSync(fp)) { res.writeHead(404); res.end(); return; }
+            const ext = path.extname(fp);
+            const mime = { '.html': 'text/html', '.json': 'application/json', '.jpg': 'image/jpeg', '.hdr': 'application/octet-stream' }[ext] || 'application/octet-stream';
+            res.writeHead(200, { 'Content-Type': mime });
+            fs.createReadStream(fp).pipe(res);
+          });
+          await new Promise(r => server.listen(0, '127.0.0.1', r));
+          const port = server.address().port;
+
+          let frameIndices = [];
+          if (PREVIEW) {
+            if (WID < 16) {
+              const idx = Math.min(N - 1, Math.round((WID / 15) * (N - 1)));
+              frameIndices = [idx];
+            }
+          } else {
+            const per = Math.ceil(N / TOTAL);
+            const s = WID * per;
+            const e = Math.min(N, s + per);
+            for (let i = s; i < e; i++) frameIndices.push(i);
+          }
+
+          if (frameIndices.length === 0) {
+            console.log(`Worker ${WID}: no frames assigned.`);
+            server.close();
+            process.exit(0);
+          }
+
+          const browser = await chromium.launch({
+            headless: true,
+            args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+          });
+          const page = await browser.newPage({ viewport: { width: W, height: H } });
+          await page.goto(`http://127.0.0.1:${port}/scene.html?w=${W}&h=${H}`, { waitUntil: 'networkidle' });
+          await page.waitForFunction(() => window.__ready === true, null, { timeout: 120000 });
+
+          fs.mkdirSync('out/frames', { recursive: true });
+          for (let k = 0; k < frameIndices.length; k++) {
+            const fi = frameIndices[k];
+            const dataUrl = await page.evaluate(i => window.__renderFrame(i), fi);
+            const buf = Buffer.from(dataUrl.split(',')[1], 'base64');
+            const outName = PREVIEW
+              ? `out/frames/frame_${String(WID).padStart(2, '0')}.jpg`
+              : `out/frames/f_${String(k).padStart(5, '0')}.jpg`;
+            fs.writeFileSync(outName, buf);
+            if (k % 25 === 0) console.log(`W${WID}: ${k + 1}/${frameIndices.length} (sim frame ${fi})`);
+          }
+
+          await browser.close();
+          server.close();
+
+          if (!PREVIEW) {
+            const chunkName = `out/chunk_${String(WID).padStart(2, '0')}.mp4`;
+            const r = spawnSync('ffmpeg', [
+              '-y', '-framerate', '60', '-i', 'out/frames/f_%05d.jpg',
+              '-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p',
+              chunkName
+            ], { stdio: 'inherit' });
+            if (r.status !== 0) process.exit(r.status);
+            fs.rmSync('out/frames', { recursive: true, force: true });
+          }
+          WRK_EOF
+
+      - name: Render Assigned 4K Frames
+        env:
+          WORKER_ID: ${{ matrix.worker }}
+          TOTAL_WORKERS: "20"
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+        run: node render_worker.mjs
+
+      - name: Upload Worker Output
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble4k-w-${{ matrix.worker }}
+          path: |
+            out/chunk_*.mp4
+            out/frames/*.jpg
+          if-no-files-found: ignore
+          retention-days: 3
+
+  assemble:
+    name: 3. Assemble 4K Marble Race (Contact Sheet or Full 60fps MP4 + ASMR Audio)
+    needs: [simulate, render]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install FFmpeg & Fonts
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Download Physics Audio
+        uses: actions/download-artifact@v4
+        with:
+          name: race-sim-data
+          path: .
+
+      - name: Download All 20 Worker Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: marble4k-w-*
+          path: downloaded
+          merge-multiple: true
+
+      - name: Build 16-Frame 4K Preview Contact Sheet (if preview_only == true)
+        if: ${{ inputs.preview_only == true }}
+        run: |
+          mkdir -p all_frames
+          find downloaded -type f -name "frame_*.jpg" -exec cp {} all_frames/ \;
+          ls -1 all_frames/frame_*.jpg | sort | sed "s/^/file '/;s/$/'/" > preview_concat.txt
+          cat preview_concat.txt
+          ffmpeg -y -f concat -safe 0 -i preview_concat.txt \
+            -vf "scale=540:960,tile=4x4" -frames:v 1 preview_marble_4k_contact_sheet.png
+          ls -lh preview_marble_4k_contact_sheet.png
+
+      - name: Assemble Full 4K 60fps Marble Race + Hook Pill + Real ASMR Audio + Size-Only Compression
+        if: ${{ inputs.preview_only == false }}
+        env:
+          CODEC: ${{ inputs.compression_codec }}
+        run: |
+          find downloaded -type f -name "chunk_*.mp4" | sort | sed "s/^/file '/;s/$/'/" > concat.txt
+          cat concat.txt
+
+          DRAW="drawbox=x=(w-980)/2:y=520:w=980:h=168:color=0x166534@0.94:t=fill:enable='between(t,0,4.2)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='Choose a marble':fontcolor=white:fontsize=82:x=(w-text_w)/2:y=566:enable='between(t,0,4.2)'"
+          VF="scale=2160:3840,setsar=1,fps=60,${DRAW},format=yuv420p"
+
+          if [ "$CODEC" = "h265" ]; then
+            ffmpeg -y -f concat -safe 0 -i concat.txt -i audio_asmr.wav \
+              -vf "$VF" -map 0:v:0 -map 1:a:0 \
+              -c:v libx265 -preset slow -crf 21 -tag:v hvc1 -pix_fmt yuv420p \
+              -x265-params "aq-mode=3:psy-rd=2.0:deblock=-1,-1" \
+              -c:a aac -b:a 192k -ar 44100 -ac 2 \
+              -shortest -movflags +faststart marble_race_photoreal_4K_60fps.mp4
+          else
+            ffmpeg -y -f concat -safe 0 -i concat.txt -i audio_asmr.wav \
+              -vf "$VF" -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset slow -crf 21 -profile:v high -level 5.2 -pix_fmt yuv420p \
+              -c:a aac -b:a 192k -ar 44100 -ac 2 \
+              -shortest -movflags +faststart marble_race_photoreal_4K_60fps.mp4
+          fi
+          ls -lh marble_race_photoreal_4K_60fps.mp4
+
+      - name: Upload Final 4K Marble Race Deliverable
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-race-photoreal-4K
+          path: |
+            preview_marble_4k_contact_sheet.png
+            marble_race_photoreal_4K_60fps.mp4
+          if-no-files-found: error
+          retention-days: 7
