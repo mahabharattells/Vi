@@ -1,0 +1,1301 @@
+name: Photorealistic 10-Stage Multi-Toy Marble Race 90s 4K 60fps (20 Workers)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_only:
+        description: "true = fast 20-frame 4K preview contact sheet (2 frames per stage) | false = full 90s 4K 60fps race + real ASMR audio"
+        type: boolean
+        default: true
+      race_seed:
+        description: "Random seed for physics & winner (change anytime for a brand-new unpredictable race)"
+        type: string
+        default: "7741"
+      compression_codec:
+        description: "Final 4K size-only compression (h265 = smallest file with zero quality drop, h264 = max compatibility)"
+        type: choice
+        default: "h265"
+        options:
+          - "h265"
+          - "h264"
+
+jobs:
+  simulate:
+    name: 1. Simulate 10-Stage 240Hz Physics + Multi-Material Real ASMR Audio
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install NumPy & SciPy
+        run: python3 -m pip install -q numpy scipy
+
+      - name: Run 10-Stage 90s Multi-Toy Physics Engine (240Hz -> 60fps)
+        env:
+          SEED: ${{ inputs.race_seed }}
+        run: |
+          cat << 'SIM_EOF' > simulate.mjs
+          import fs from 'fs';
+
+          const seedNum = parseInt(process.env.SEED || '7741', 10) || 7741;
+          const FPS = 60;
+          const SUB = 4;
+          const DT = 1.0 / (FPS * SUB);
+          const R = 0.012; // 24mm marble
+
+          let _s = seedNum >>> 0;
+          function rand() {
+            _s |= 0; _s = (_s + 0x6D2B79F5) | 0;
+            let t = Math.imul(_s ^ (_s >>> 15), 1 | _s);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          }
+
+          // 10-Stage Continuous 3D Path Waypoints + Physics Obstacles
+          // All 4 marbles traverse Stages 1..10 with real forces, collisions, equalizers, and 5+ overtakes!
+          // Coordinate system: X = along wall, Y = height above oak floor (Y=0), Z = out from back wall (Z=0)
+
+          const pegsStage9 = [];
+          for (let row = 0; row < 9; row++) {
+            const x = -0.64 + row * 0.095;
+            const cols = (row % 2 === 0) ? 4 : 3;
+            for (let c = 0; c < cols; c++) {
+              const zOff = (c - (cols - 1) / 2) * 0.040;
+              pegsStage9.push({ x, z: 0.72 + zOff, r: 0.0045 });
+            }
+          }
+
+          const xyloBars = [];
+          for (let i = 0; i < 8; i++) {
+            xyloBars.push({ x: -0.84 + i * 0.075, noteIdx: i });
+          }
+
+          const marbles = [
+            { id: 0, name: 'Pink',  x: -1.10, y: 1.72 + R, z: 0.185, vx: 0, vy: 0, vz: 0, stage: 1, lane: 0, tLocal: 0, rx: 0, rz: 0, finished: false, order: 0, lastXylo: -1, gaussDone: false, seesawDone: false },
+            { id: 1, name: 'Green', x: -1.10, y: 1.72 + R, z: 0.222, vx: 0, vy: 0, vz: 0, stage: 1, lane: 1, tLocal: 0, rx: 0, rz: 0, finished: false, order: 0, lastXylo: -1, gaussDone: false, seesawDone: false },
+            { id: 2, name: 'Red',   x: -1.10, y: 1.72 + R, z: 0.258, vx: 0, vy: 0, vz: 0, stage: 1, lane: 2, tLocal: 0, rx: 0, rz: 0, finished: false, order: 0, lastXylo: -1, gaussDone: false, seesawDone: false },
+            { id: 3, name: 'Blue',  x: -1.10, y: 1.72 + R, z: 0.295, vx: 0, vy: 0, vz: 0, stage: 1, lane: 3, tLocal: 0, rx: 0, rz: 0, finished: false, order: 0, lastXylo: -1, gaussDone: false, seesawDone: false },
+          ];
+
+          // Per-marble slight physical personality + dynamic stage speed variance for natural overtakes
+          const baseBias = marbles.map(() => 0.96 + rand() * 0.08);
+          let seesawDir = (rand() > 0.5) ? 1 : -1;
+          let seesawAngle = seesawDir * 0.30;
+          let screwAngle = 0;
+          let paddleAngle = 0;
+          let screwQueueCount = 0;
+          let gaussTriggerCount = 0;
+          let finishedCount = 0;
+          let finishFrame = -1;
+
+          const events = [];
+          const frames = [];
+          const GATE_T = 3.2;
+          const MAX_FRAMES = Math.round(94 * FPS);
+
+          function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+          // Height helper for sloped decks
+          function yStage2(x) { return 1.72 - ((x - (-1.10)) / 0.85) * 0.24; } // -1.10 -> -0.25 : 1.72 -> 1.48
+          function yStage3(x) { return 1.48 - ((x - (-0.25)) / 0.60) * 0.24; } // -0.25 -> +0.35 : 1.48 -> 1.24
+          function yStage7(x) { return 1.12 - ((0.10 - x) / 0.80) * 0.26; }    // +0.10 -> -0.70 : 1.12 -> 0.86
+          function yStage9(x) { return 0.52 - ((x - (-0.72)) / 1.48) * 0.38; } // -0.72 -> +0.76 : 0.52 -> 0.14
+
+          // Critically-damped smooth pack camera state
+          let camPos = [-1.05, 1.98, 0.72];
+          let camVel = [0, 0, 0];
+          let tgtPos = [-1.08, 1.72, 0.24];
+          let tgtVel = [0, 0, 0];
+
+          function springStep(pos, vel, target, stiffness, damping, dt) {
+            for (let k = 0; k < 3; k++) {
+              const force = (target[k] - pos[k]) * stiffness - vel[k] * damping;
+              vel[k] += force * dt;
+              pos[k] += vel[k] * dt;
+            }
+          }
+
+          // Progress metric 0..10 for accurate pack ranking
+          function progressOf(m) {
+            switch (m.stage) {
+              case 1: return 0.0;
+              case 2: return 1.0 + clamp((m.x + 0.90) / 0.65, 0, 1);
+              case 3: return 2.0 + clamp((m.x + 0.25) / 0.60, 0, 1);
+              case 4: return 3.0 + clamp(m.tLocal / 8.5, 0, 1);
+              case 5: return 4.0 + clamp((0.92 - m.x) / 0.82, 0, 1);
+              case 6: return 5.0 + clamp((m.y - 0.14) / 0.98, 0, 1);
+              case 7: return 6.0 + clamp((0.10 - m.x) / 0.80, 0, 1);
+              case 8: return 7.0 + clamp(m.tLocal / 7.5, 0, 1);
+              case 9: return 8.0 + clamp((m.x + 0.72) / 1.04, 0, 1);
+              case 10: return 9.0 + clamp((m.x - 0.32) / 0.44, 0, 1);
+              default: return 10.0;
+            }
+          }
+
+          for (let f = 0; f < MAX_FRAMES; f++) {
+            const frameT = f / FPS;
+
+            for (let sub = 0; sub < SUB; sub++) {
+              const t = frameT + sub * DT;
+              screwAngle += 3.6 * DT;
+              paddleAngle += 2.85 * DT;
+              seesawAngle += (seesawDir * 0.30 - seesawAngle) * 14.0 * DT;
+
+              for (let i = 0; i < 4; i++) {
+                const m = marbles[i];
+                if (m.finished) continue;
+
+                // STAGE 1: Start Gate
+                if (m.stage === 1) {
+                  if (t >= GATE_T) {
+                    m.stage = 2;
+                    m.vx = 0.07 + rand() * 0.05;
+                    m.vz = (rand() - 0.5) * 0.02;
+                    if (i === 0) events.push({ t, type: 'button', amp: 1.0 });
+                  }
+                  continue;
+                }
+
+                // STAGE 2: Quadrilla Birch Xylophone Stairs (-0.90 -> -0.25, Z=0.24)
+                if (m.stage === 2) {
+                  m.vx += 0.38 * baseBias[i] * DT;
+                  m.vx *= (1 - 1.45 * DT);
+                  m.vx = clamp(m.vx, 0.075, 0.16);
+                  m.x += m.vx * DT;
+                  m.vz += (0.24 - m.z) * 1.4 * DT + (rand() - 0.5) * 0.08 * DT;
+                  m.vz *= (1 - 2.2 * DT);
+                  m.z = clamp(m.z + m.vz * DT, 0.175, 0.305);
+                  m.y = yStage2(m.x) + R;
+                  m.rz -= m.vx * DT / R;
+
+                  for (const bar of xyloBars) {
+                    if (Math.abs(m.x - bar.x) < 0.012 && m.lastXylo !== bar.noteIdx) {
+                      m.lastXylo = bar.noteIdx;
+                      events.push({ t, type: 'xylo', note: bar.noteIdx, amp: 0.72 + rand() * 0.25 });
+                    }
+                  }
+                  if (m.x >= -0.25) {
+                    m.stage = 3;
+                    m.seesawDone = false;
+                  }
+                  continue;
+                }
+
+                // STAGE 3: Weighted Wooden Seesaw Flip-Flop Diverter (-0.25 -> +0.35) [OVERTAKE #1]
+                if (m.stage === 3) {
+                  if (!m.seesawDone && m.x >= -0.22) {
+                    m.seesawDone = true;
+                    // Route alternatingly onto Fast Rail (lane 0: Z=0.19) vs Slow Zig-Zag (lane 1: Z=0.295)
+                    m.lane = (seesawDir > 0) ? 1 : 0; // First marble gets slow zig-zag so 2nd overtakes!
+                    seesawDir = -seesawDir;
+                    events.push({ t, type: 'seesaw', amp: 0.9 });
+                  }
+                  const targetZ = (m.lane === 0) ? 0.19 : 0.295;
+                  const targetSpeed = (m.lane === 0) ? (0.145 + rand() * 0.02) : (0.082 + rand() * 0.015);
+                  m.vx += (targetSpeed - m.vx) * 2.5 * DT;
+                  m.x += m.vx * DT;
+                  // Zig-zag bounce on slow lane
+                  if (m.lane === 1) {
+                    const zig = Math.sin((m.x + 0.20) * 34.0) * 0.022;
+                    m.z += ((targetZ + zig) - m.z) * 10.0 * DT;
+                    if (Math.abs(Math.cos((m.x + 0.20) * 34.0)) > 0.996) {
+                      events.push({ t, type: 'wood_hit', amp: 0.45 });
+                    }
+                  } else {
+                    m.z += (targetZ - m.z) * 8.0 * DT;
+                  }
+                  m.y = yStage3(m.x) + R;
+                  m.rz -= m.vx * DT / R;
+
+                  if (m.x >= 0.35) {
+                    m.stage = 4;
+                    m.tLocal = 0;
+                    m.lane = (rand() > 0.5) ? 1 : -1;
+                  }
+                  continue;
+                }
+
+                // STAGE 4: SpaceRail Twin Chrome Wire Loop-de-Loop (+0.35 -> +0.92, 360° vertical loop!)
+                if (m.stage === 4) {
+                  const spdMul = 0.92 + (m.id === 2 ? 0.14 : rand() * 0.10);
+                  m.tLocal += DT * spdMul;
+                  const u = m.tLocal / 8.5; // ~8.5s across coaster + loop
+                  if (u < 0.32) {
+                    // Entry chute to loop bottom
+                    const a = u / 0.32;
+                    m.x = 0.35 + a * 0.27;
+                    m.y = 1.24 - a * 0.34 + R;
+                    m.z = 0.24 + a * 0.08;
+                  } else if (u < 0.72) {
+                    // 360° Vertical Corkscrew Loop! (center 0.62, 1.05, radius 0.15)
+                    const a = (u - 0.32) / 0.40;
+                    const theta = -Math.PI / 2 + a * Math.PI * 2.0;
+                    m.x = 0.62 + Math.cos(theta) * 0.15;
+                    m.y = 1.05 + Math.sin(theta) * 0.15;
+                    m.z = 0.32 + a * 0.055;
+                    if (Math.abs(a - 0.5) < 0.008) events.push({ t, type: 'wire_ring', amp: 0.65 });
+                  } else if (u < 1.0) {
+                    // High-speed banking drop to jump lip at (0.92, 0.72, 0.42)
+                    const a = (u - 0.72) / 0.28;
+                    m.x = 0.62 + a * 0.30;
+                    m.y = 0.90 - a * 0.18 + R;
+                    m.z = 0.375 + a * 0.045;
+                  } else {
+                    // Drop straight onto the REAL OAK HARDWOOD FLOOR!
+                    m.stage = 5;
+                    m.tLocal = 0;
+                    m.x = 0.92; m.y = 0.72 + R; m.z = 0.42;
+                    m.vx = -0.18 - rand() * 0.05;
+                    m.vy = -0.10;
+                    m.vz = 0.05 + (rand() - 0.5) * 0.02;
+                    m.floorPhase = 'fall';
+                  }
+                  m.rz -= 6.5 * DT;
+                  continue;
+                }
+
+                // STAGE 5: Direct Drop to Real Oak Floor -> Roll -> Ramp -> Rubber Trampoline Bounce Jump!
+                if (m.stage === 5) {
+                  if (m.floorPhase === 'fall') {
+                    m.vy -= 9.81 * DT;
+                    m.x += m.vx * DT; m.y += m.vy * DT; m.z += m.vz * DT;
+                    if (m.y <= R) {
+                      m.y = R;
+                      if (Math.abs(m.vy) > 0.65) {
+                        events.push({ t, type: 'oak_thud', amp: Math.min(1, Math.abs(m.vy) * 0.32) });
+                        m.vy = -m.vy * 0.36; // Realistic oak floor double bounce!
+                      } else {
+                        m.vy = 0;
+                        m.floorPhase = 'roll_oak';
+                      }
+                    }
+                  } else if (m.floorPhase === 'roll_oak') {
+                    // Roll right-to-left across sunlit oak floorboards toward launch wedge at X=0.48
+                    const speed = 0.16 + rand() * 0.02;
+                    m.vx += (-speed - m.vx) * 3.0 * DT;
+                    m.x += m.vx * DT;
+                    m.z += (0.56 - m.z) * 3.5 * DT;
+                    m.y = R;
+                    if (m.x <= 0.52 && m.x >= 0.44) {
+                      // Climb wooden launch wedge
+                      const w = (0.52 - m.x) / 0.08;
+                      m.y = R + w * 0.065;
+                    }
+                    if (m.x < 0.44) {
+                      // Launch off wedge onto trampoline at X=0.31, Y=0.075!
+                      m.floorPhase = 'jump1';
+                      m.vx = -0.44;
+                      m.vy = 0.72;
+                    }
+                  } else if (m.floorPhase === 'jump1') {
+                    m.vy -= 9.81 * DT;
+                    m.x += m.vx * DT; m.y += m.vy * DT;
+                    m.z += (0.56 - m.z) * 4.0 * DT;
+                    // Hit rubber trampoline pad at X ~ 0.31, Y = 0.08
+                    if (m.x <= 0.34 && m.y <= 0.085 + R && m.vy < 0) {
+                      m.y = 0.085 + R;
+                      m.floorPhase = 'boing';
+                      m.vx = -0.36;
+                      m.vy = 1.62; // Crisp high trampoline arc into Archimedes Screw catch funnel!
+                      events.push({ t, type: 'trampoline', amp: 1.0 });
+                    }
+                  } else if (m.floorPhase === 'boing') {
+                    m.vy -= 9.81 * DT;
+                    m.x += m.vx * DT; m.y += m.vy * DT;
+                    m.z += (0.56 - m.z) * 5.0 * DT;
+                    if (m.x <= 0.13 && m.y <= 0.17 + R && m.vy < 0) {
+                      // Landed cleanly inside Archimedes Screw intake!
+                      m.stage = 6;
+                      m.tLocal = 0;
+                      m.screwSlot = screwQueueCount++;
+                      m.x = 0.10; m.y = 0.15 + R; m.z = 0.56;
+                      events.push({ t, type: 'plastic_drop', amp: 0.7 });
+                    }
+                  }
+                  m.rz -= m.vx * DT / R;
+                  continue;
+                }
+
+                // STAGE 6: Motorized 3D-Printed Archimedes Screw Lift (X=0.10, Y: 0.15 -> 1.12, Z=0.56) [PACK EQUALIZER]
+                if (m.stage === 6) {
+                  // Smooth helical ascent — slightly faster for later arrivals so the pack regroups tightly!
+                  const liftSpeed = 0.115 + m.screwSlot * 0.012;
+                  m.y += liftSpeed * DT;
+                  const ang = (m.y - 0.15) * 28.0 + screwAngle * 0.25;
+                  m.x = 0.10 + Math.cos(ang) * 0.022;
+                  m.z = 0.56 + Math.sin(ang) * 0.022;
+                  m.rx += 3.0 * DT;
+                  if (m.y >= 1.12 + R) {
+                    m.stage = 7;
+                    m.x = 0.07; m.y = yStage7(0.07) + R; m.z = 0.56 + (rand() - 0.5) * 0.02;
+                    m.vx = -0.10; m.vz = 0;
+                    m.gaussDone = false;
+                  }
+                  continue;
+                }
+
+                // STAGE 7: GraviTrax Hex Track + Magnetic Gauss Cannon (+0.10 -> -0.70, Z=0.56) [OVERTAKE #2]
+                if (m.stage === 7) {
+                  m.vx -= 0.42 * DT;
+                  m.vx *= (1 - 1.55 * DT);
+                  m.vx = clamp(m.vx, -0.36, -0.085);
+
+                  // Magnetic Gauss Cannon at X = -0.25: fires 2nd & 3rd marbles with turbo magnetic kick!
+                  if (!m.gaussDone && m.x <= -0.24) {
+                    m.gaussDone = true;
+                    gaussTriggerCount++;
+                    if (gaussTriggerCount >= 2) {
+                      m.vx = -0.34; // Turbo overtake rocket!
+                      events.push({ t, type: 'gauss_snap', amp: 1.0 });
+                    } else {
+                      m.vx = -0.11; // 1st marble slows slightly loading the magnet
+                      events.push({ t, type: 'wall', amp: 0.6 });
+                    }
+                  }
+                  m.x += m.vx * DT;
+                  m.z += (0.56 + (m.id - 1.5) * 0.014 - m.z) * 3.0 * DT;
+                  m.y = yStage7(m.x) + R;
+                  m.rz -= m.vx * DT / R;
+
+                  if (m.x <= -0.70) {
+                    m.stage = 8;
+                    m.tLocal = 0;
+                    // Enter Clear Acrylic Vortex Funnel tangentially!
+                    m.x = -0.70; m.z = 0.56 + ((m.id % 2 === 0) ? 0.06 : -0.06);
+                    m.vx = -0.28 - rand() * 0.14;
+                    m.vz = ((m.id % 2 === 0) ? 1 : -1) * (0.34 + rand() * 0.18);
+                    // Randomize orbital duration slightly so trailing marbles can drop BEFORE leader!
+                    m.funnelMaxT = 4.2 + rand() * 3.6;
+                    events.push({ t, type: 'funnel_enter', amp: 0.75 });
+                  }
+                  continue;
+                }
+
+                // STAGE 8: Clear Acrylic Twin Vortex Funnel (center X=-0.80, Z=0.56, Y: 0.84 -> 0.58) [OVERTAKE #3]
+                if (m.stage === 8) {
+                  const fx = -0.80, fz = 0.56;
+                  const dx = m.x - fx, dz = m.z - fz;
+                  const dist = Math.hypot(dx, dz) + 1e-6;
+                  m.vx += (-dx / dist) * 1.95 * DT;
+                  m.vz += (-dz / dist) * 1.95 * DT;
+                  if (dist > 0.125 - R) {
+                    const ux = dx / dist, uz = dz / dist;
+                    m.x = fx + ux * (0.125 - R);
+                    m.z = fz + uz * (0.125 - R);
+                    const vn = m.vx * ux + m.vz * uz;
+                    if (vn > 0) { m.vx -= 1.35 * vn * ux; m.vz -= 1.35 * vn * uz; }
+                  }
+                  m.vx *= (1 - 0.28 * DT);
+                  m.vz *= (1 - 0.28 * DT);
+                  m.x += m.vx * DT; m.z += m.vz * DT;
+                  m.y = 0.62 + Math.min(0.11, dist * 0.88) + R;
+                  m.tLocal += DT;
+
+                  // Pull inward smoothly as funnelMaxT approaches
+                  if (m.tLocal > m.funnelMaxT * 0.7) {
+                    m.vx += (-dx / dist) * 2.2 * DT;
+                    m.vz += (-dz / dist) * 2.2 * DT;
+                  }
+                  if (dist < 0.022 || m.tLocal > m.funnelMaxT) {
+                    m.stage = 9;
+                    m.x = -0.72; m.y = yStage9(-0.72) + R;
+                    m.z = 0.72 + (rand() - 0.5) * 0.06;
+                    m.vx = 0.12 + rand() * 0.04;
+                    m.vz = (rand() - 0.5) * 0.08;
+                    events.push({ t, type: 'funnel_drop', amp: 0.85 });
+                  }
+                  continue;
+                }
+
+                // STAGE 9: Wooden Pachinko Brass Pins + Motorized 4-Blade Paddle Wheel (-0.72 -> +0.32, Z=0.72) [OVERTAKE #4]
+                if (m.stage === 9) {
+                  m.vx += 0.58 * DT;
+                  m.vx *= (1 - 1.35 * DT);
+                  m.vz *= (1 - 1.25 * DT);
+                  const spd = Math.hypot(m.vx, m.vz);
+                  if (spd > 0.22) { m.vx *= 0.22 / spd; m.vz *= 0.22 / spd; }
+                  if (m.vx < 0.055) m.vx = 0.055;
+
+                  m.x += m.vx * DT; m.z += m.vz * DT;
+                  if (m.z < 0.64 + R) { m.z = 0.64 + R; m.vz = Math.abs(m.vz) * 0.6; }
+                  if (m.z > 0.80 - R) { m.z = 0.80 - R; m.vz = -Math.abs(m.vz) * 0.6; }
+
+                  // Collide brass Pachinko pins
+                  for (const p of pegsStage9) {
+                    const dx = m.x - p.x, dz = m.z - p.z;
+                    const dist = Math.hypot(dx, dz);
+                    const minD = R + p.r;
+                    if (dist < minD && dist > 1e-6) {
+                      const ux = dx / dist, uz = dz / dist;
+                      m.x += ux * (minD - dist); m.z += uz * (minD - dist);
+                      const vn = m.vx * ux + m.vz * uz;
+                      if (vn < 0) {
+                        m.vx -= 1.65 * vn * ux; m.vz -= 1.65 * vn * uz;
+                        m.vz += (rand() - 0.5) * 0.05;
+                        events.push({ t, type: 'brass_pin', amp: clamp(-vn * 3.5, 0.3, 1.0) });
+                      }
+                    }
+                  }
+
+                  // Motorized 4-blade spinning wooden paddle at X = -0.18, Z = 0.72
+                  if (Math.abs(m.x - (-0.18)) < 0.035) {
+                    const bladePhase = Math.abs(Math.sin(paddleAngle * 2.0));
+                    if (bladePhase > 0.86) {
+                      m.vx = Math.max(0.03, m.vx * 0.45);
+                      m.vz += (rand() - 0.5) * 0.14;
+                      events.push({ t, type: 'wood_hit', amp: 0.7 });
+                    }
+                  }
+
+                  m.y = yStage9(m.x) + R;
+                  m.rz -= m.vx * DT / R;
+
+                  if (m.x >= 0.32) m.stage = 10;
+                  continue;
+                }
+
+                // STAGE 10: Narrow 3D-Printed Etched Finish Chute (+0.32 -> +0.76, Z=0.72) [PHOTO FINISH!]
+                if (m.stage === 10) {
+                  m.vx += 0.65 * DT;
+                  m.vx = clamp(m.vx, 0.12, 0.28);
+                  m.x += m.vx * DT;
+                  m.z += (0.72 - m.z) * 12.0 * DT;
+                  m.y = yStage9(m.x) + R;
+                  m.rz -= m.vx * DT / R;
+
+                  const stopX = 0.74 - finishedCount * (R * 2.08);
+                  if (m.x >= stopX) {
+                    m.x = stopX; m.z = 0.72; m.y = yStage9(m.x) + R;
+                    m.vx = 0; m.vy = 0; m.vz = 0;
+                    m.finished = true;
+                    finishedCount++;
+                    m.order = finishedCount;
+                    events.push({ t, type: 'finish_clack', amp: 1.0 });
+                  }
+                }
+              }
+
+              // Marble-to-marble real elastic collisions on shared stages
+              for (let i = 0; i < 4; i++) {
+                for (let j = i + 1; j < 4; j++) {
+                  const a = marbles[i], b = marbles[j];
+                  if (a.stage === 1 || b.stage === 1 || a.stage === 6 || b.stage === 6) continue;
+                  const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+                  const dist = Math.hypot(dx, dy, dz);
+                  if (dist < 2 * R && dist > 1e-6) {
+                    const ux = dx / dist, uz = dz / dist;
+                    const pen = (2 * R - dist) * 0.5;
+                    if (!a.finished) { a.x -= ux * pen; a.z -= uz * pen; }
+                    if (!b.finished) { b.x += ux * pen; b.z += uz * pen; }
+                    const vn = (b.vx - a.vx) * ux + (b.vz - a.vz) * uz;
+                    if (vn < 0) {
+                      const imp = -1.75 * vn * 0.5;
+                      if (!a.finished) { a.vx -= imp * ux; a.vz -= imp * uz; }
+                      if (!b.finished) { b.vx += imp * ux; b.vz += imp * uz; }
+                      if (-vn > 0.04) events.push({ t, type: 'marble_hit', amp: clamp(-vn * 3.0, 0.25, 1.0) });
+                    }
+                  }
+                }
+              }
+            }
+
+            // SMART PACK-AWARE NEAT CAMERA TRACKING
+            // Ranks all 4 marbles, keeps top 3-4 framed with dynamic zoom-out when spread widens!
+            const ranked = marbles.slice().sort((a, b) => progressOf(b) - progressOf(a));
+            const lead = ranked[0];
+            // Include marbles within 0.65m of leader so trailing marble can briefly slip behind and burst back in!
+            const visiblePack = ranked.filter(m => Math.hypot(m.x - lead.x, m.y - lead.y, m.z - lead.z) < 0.68);
+            const cx = visiblePack.reduce((s, m) => s + m.x, 0) / visiblePack.length;
+            const cy = visiblePack.reduce((s, m) => s + m.y, 0) / visiblePack.length;
+            const cz = visiblePack.reduce((s, m) => s + m.z, 0) / visiblePack.length;
+
+            // Compute pack spread to dynamically pull camera back smoothly
+            let spread = 0;
+            for (const m of visiblePack) {
+              spread = Math.max(spread, Math.hypot(m.x - cx, m.y - cy));
+            }
+            const zoomOut = clamp(spread * 0.72, 0.0, 0.36);
+
+            let desTgt = [lead.x * 0.45 + cx * 0.55, lead.y * 0.45 + cy * 0.55, lead.z * 0.45 + cz * 0.55];
+            let desCam = [desTgt[0] + 0.06, desTgt[1] + 0.26 + zoomOut * 0.42, desTgt[2] + 0.52 + zoomOut];
+
+            if (frameT < 3.0) {
+              // Crisp Hook framing on Start Gate + Big Red START Button
+              desTgt = [-1.08, 1.72, 0.25];
+              desCam = [-1.00, 1.98, 0.64];
+            } else if (lead.stage === 5) {
+              // Low dramatic angle for Real Oak Floor Bounce & Trampoline Jump!
+              desTgt = [0.46, 0.20, 0.54];
+              desCam = [0.54, 0.42, 1.24];
+            } else if (lead.stage === 6) {
+              // Vertical tracking up the Archimedes Screw Lift
+              desTgt = [0.10, cy, 0.56];
+              desCam = [0.22, cy + 0.14, 1.18];
+            } else if (finishedCount === 4) {
+              // Hero close-up on the Finish Chute showing all 4 marbles stacked cleanly!
+              desTgt = [0.64, 0.16, 0.72];
+              desCam = [0.76, 0.46, 1.12];
+            }
+
+            // Critically-damped spring camera (super smooth, zero jitter!)
+            springStep(camPos, camVel, desCam, 18.0, 8.6, 1 / FPS);
+            springStep(tgtPos, tgtVel, desTgt, 24.0, 9.8, 1 / FPS);
+
+            const swayX = Math.sin(frameT * 0.95) * 0.003;
+            const swayY = Math.cos(frameT * 0.78) * 0.0025;
+
+            const speedSum = marbles.reduce((s, m) => s + Math.hypot(m.vx, m.vy, m.vz), 0);
+            const activeStage = lead.stage;
+
+            frames.push({
+              t: +frameT.toFixed(4),
+              stage: activeStage,
+              gateOpen: frameT >= GATE_T ? Math.min(1, (frameT - GATE_T) * 6.0) : 0,
+              btnPress: (frameT >= GATE_T - 0.14 && frameT <= GATE_T + 0.35) ? 1 : 0,
+              seesawAngle: +seesawAngle.toFixed(4),
+              screwAngle: +screwAngle.toFixed(3),
+              paddleAngle: +paddleAngle.toFixed(3),
+              cam: [+(camPos[0] + swayX).toFixed(4), +(camPos[1] + swayY).toFixed(4), +camPos[2].toFixed(4)],
+              tgt: [+tgtPos[0].toFixed(4), +tgtPos[1].toFixed(4), +tgtPos[2].toFixed(4)],
+              speedSum: +speedSum.toFixed(3),
+              marbles: marbles.map(m => [+m.x.toFixed(4), +m.y.toFixed(4), +m.z.toFixed(4), +m.rx.toFixed(3), +m.rz.toFixed(3)])
+            });
+
+            if (finishedCount === 4) {
+              if (finishFrame < 0) finishFrame = f;
+              if (f - finishFrame > Math.round(4.0 * FPS)) break;
+            }
+          }
+
+          const standings = marbles.slice().sort((a, b) => (a.order || 99) - (b.order || 99)).map(m => m.name);
+          console.log(`10-Stage Sim complete: ${frames.length} frames (${(frames.length/FPS).toFixed(2)}s) | Order: ${standings.join(' > ')} | Events: ${events.length}`);
+
+          fs.writeFileSync('race_sim.json', JSON.stringify({
+            fps: FPS, radius: R, standings, pegsStage9, xyloBars, events, frames
+          }));
+          SIM_EOF
+          node simulate.mjs
+          ls -lh race_sim.json
+
+      - name: Synthesize Multi-Material Real Acoustic ASMR Audio (audio_asmr.wav)
+        run: |
+          cat << 'AUD_EOF' > gen_audio.py
+          import json, numpy as np
+          from scipy.io import wavfile
+          from scipy.signal import butter, lfilter
+
+          with open("race_sim.json") as f:
+              sim = json.load(f)
+
+          sr = 44100
+          fps = sim["fps"]
+          n_frames = len(sim["frames"])
+          dur = n_frames / fps
+          N = int(dur * sr) + sr
+          L = np.zeros(N, dtype=np.float32)
+          R = np.zeros(N, dtype=np.float32)
+          rng = np.random.default_rng(77)
+
+          # Continuous realistic surface-modulated rolling sound
+          white = rng.standard_normal(N).astype(np.float32)
+          b_wood, a_wood = butter(3, [220/(sr/2), 1450/(sr/2)], btype='band')
+          b_wire, a_wire = butter(3, [1400/(sr/2), 4200/(sr/2)], btype='band')
+          roll_wood = lfilter(b_wood, a_wood, white)
+          roll_wire = lfilter(b_wire, a_wire, white)
+
+          env_wood = np.zeros(N, dtype=np.float32)
+          env_wire = np.zeros(N, dtype=np.float32)
+          for fi, fr in enumerate(sim["frames"]):
+              i0 = int(fi * sr / fps)
+              i1 = min(N, int((fi + 1) * sr / fps))
+              spd = min(1.0, fr["speedSum"] * 0.65)
+              if fr["stage"] == 4:
+                  env_wire[i0:i1] = spd
+              elif fr["stage"] != 1:
+                  env_wood[i0:i1] = spd
+
+          b_lp, a_lp = butter(2, 10.0/(sr/2), btype='low')
+          env_wood = np.clip(lfilter(b_lp, a_lp, env_wood), 0, 1)
+          env_wire = np.clip(lfilter(b_lp, a_lp, env_wire), 0, 1)
+          L += roll_wood * env_wood * 0.13 + roll_wire * env_wire * 0.09
+          R += np.roll(roll_wood, 15) * env_wood * 0.13 + np.roll(roll_wire, 11) * env_wire * 0.09
+
+          def add_imp(t_sec, wav, amp, pan=0.0):
+              idx = int(t_sec * sr)
+              if idx < 0 or idx >= N: return
+              end = min(N, idx + len(wav))
+              seg = wav[:end - idx] * amp
+              L[idx:end] += seg * np.sqrt(0.5 * (1.0 - pan))
+              R[idx:end] += seg * np.sqrt(0.5 * (1.0 + pan))
+
+          # C5 Major Xylophone Frequencies (Quadrilla real musical bars!)
+          XYLO_HZ = [523.25, 587.33, 659.25, 698.46, 783.99, 880.00, 987.77, 1046.50]
+          t_s = np.arange(int(0.055 * sr)) / sr
+          t_m = np.arange(int(0.24 * sr)) / sr
+
+          for ev in sim["events"]:
+              et, amp, tp = ev["t"], float(ev.get("amp", 0.7)), ev["type"]
+              pan = float(rng.uniform(-0.35, 0.35))
+
+              if tp == "button":
+                  w = np.sin(2*np.pi*390*t_s)*np.exp(-t_s*90) + 0.55*rng.standard_normal(len(t_s))*np.exp(-t_s*180)
+                  add_imp(et, w, 0.60, 0.0)
+              elif tp == "xylo":
+                  f0 = XYLO_HZ[int(ev.get("note", 0)) % len(XYLO_HZ)]
+                  w = (0.75*np.sin(2*np.pi*f0*t_m)*np.exp(-t_m*13.0) +
+                       0.30*np.sin(2*np.pi*(f0*2.756)*t_m)*np.exp(-t_m*38.0) +
+                       0.25*np.sin(2*np.pi*1900*t_m)*np.exp(-t_m*160.0))
+                  add_imp(et, w, 0.34 * amp, pan)
+              elif tp == "seesaw":
+                  w = 0.8*np.sin(2*np.pi*260*t_s)*np.exp(-t_s*65) + 0.4*np.sin(2*np.pi*610*t_s)*np.exp(-t_s*110)
+                  add_imp(et, w, 0.42 * amp, pan)
+              elif tp == "wire_ring":
+                  w = 0.55*np.sin(2*np.pi*2150*t_m)*np.exp(-t_m*18) + 0.35*np.sin(2*np.pi*3420*t_m)*np.exp(-t_m*26)
+                  add_imp(et, w, 0.22 * amp, pan)
+              elif tp == "oak_thud":
+                  # Deep real hardwood oak plank floor thud!
+                  w = (0.85*np.sin(2*np.pi*145*t_s)*np.exp(-t_s*52) +
+                       0.45*np.sin(2*np.pi*410*t_s)*np.exp(-t_s*95) +
+                       0.35*rng.standard_normal(len(t_s))*np.exp(-t_s*140))
+                  add_imp(et, w, 0.58 * amp, pan)
+              elif tp == "trampoline":
+                  # Elastic rubber trampoline BOING!
+                  freq = 115.0 + 75.0 * np.exp(-t_m * 14.0)
+                  phase = 2 * np.pi * np.cumsum(freq) / sr
+                  w = np.sin(phase) * np.exp(-t_m * 11.0)
+                  add_imp(et, w, 0.52 * amp, pan)
+              elif tp == "gauss_snap":
+                  # Ultra-crisp magnetic steel SNAP!
+                  w = (0.7*np.sin(2*np.pi*4200*t_s)*np.exp(-t_s*180) +
+                       0.6*np.sin(2*np.pi*1850*t_s)*np.exp(-t_s*130) +
+                       0.65*rng.standard_normal(len(t_s))*np.exp(-t_s*260))
+                  add_imp(et, w, 0.62 * amp, pan)
+              elif tp == "brass_pin":
+                  f1 = rng.uniform(2200, 3100)
+                  w = 0.7*np.sin(2*np.pi*f1*t_s)*np.exp(-t_s*145) + 0.35*np.sin(2*np.pi*f1*1.8*t_s)*np.exp(-t_s*210)
+                  add_imp(et, w, 0.26 * amp, pan)
+              elif tp in ("wood_hit", "wall", "plastic_drop", "funnel_drop", "funnel_enter"):
+                  f1 = rng.uniform(620, 1080)
+                  w = 0.75*np.sin(2*np.pi*f1*t_s)*np.exp(-t_s*105) + 0.3*rng.standard_normal(len(t_s))*np.exp(-t_s*190)
+                  add_imp(et, w, 0.24 * amp, pan)
+              elif tp in ("marble_hit", "finish_clack"):
+                  f1, f2 = rng.uniform(3100, 3800), rng.uniform(5300, 6600)
+                  w = 0.65*np.sin(2*np.pi*f1*t_s)*np.exp(-t_s*150) + 0.45*np.sin(2*np.pi*f2*t_s)*np.exp(-t_s*200)
+                  add_imp(et, w, (0.50 if tp == "finish_clack" else 0.32) * amp, pan)
+
+          # Subtle realistic indoor room acoustics
+          L += np.roll(R, int(0.015 * sr)) * 0.14
+          R += np.roll(L, int(0.021 * sr)) * 0.14
+
+          stereo = np.stack([L, R], axis=1)
+          peak = np.max(np.abs(stereo)) + 1e-6
+          stereo = np.tanh(stereo / max(peak, 0.85) * 1.15) * 0.88
+          wavfile.write("audio_asmr.wav", sr, (stereo * 32767).astype(np.int16))
+          print("Synthesized multi-material audio_asmr.wav:", dur, "sec")
+          AUD_EOF
+          python3 gen_audio.py
+          ls -lh audio_asmr.wav
+
+      - name: Upload Physics & ASMR Audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: race10-sim-data
+          path: |
+            race_sim.json
+            audio_asmr.wav
+          retention-days: 2
+
+  render:
+    name: 2. 4K Photoreal WebGL2 Worker ${{ matrix.worker }}
+    needs: simulate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download Physics Data
+        uses: actions/download-artifact@v4
+        with:
+          name: race10-sim-data
+          path: .
+
+      - name: Download Real Poly Haven CC0 2K HDRI & PBR Textures (Oak Floor, Plaster Wall, Birch Wood)
+        run: |
+          cat << 'PH_EOF' > fetch_polyhaven.py
+          import os, json, urllib.request
+          os.makedirs("tex", exist_ok=True)
+          UA = {"User-Agent": "MarbleRace10Stage4K/1.0"}
+
+          def get_json(url):
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode())
+
+          def dl(url, out):
+              if not url: return
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=60) as r, open(out, "wb") as f:
+                  f.write(r.read())
+              print("Downloaded:", out, os.path.getsize(out))
+
+          def pick_map(meta, keys, res="2k", fmt="jpg"):
+              for k in keys:
+                  if k in meta and res in meta[k] and fmt in meta[k][res]:
+                      return meta[k][res][fmt]["url"]
+              return None
+
+          hdri_meta = get_json("https://api.polyhaven.com/files/photo_studio_loft_hall")
+          dl(hdri_meta["hdri"]["2k"]["hdr"]["url"], "tex/room.hdr")
+
+          wood_meta = get_json("https://api.polyhaven.com/files/laminate_floor_02")
+          dl(pick_map(wood_meta, ["Diffuse", "diff"]), "tex/wood_diff.jpg")
+          dl(pick_map(wood_meta, ["nor_gl", "Normal"]), "tex/wood_nor.jpg")
+          dl(pick_map(wood_meta, ["Rough", "rough", "arm"]), "tex/wood_rough.jpg")
+
+          wall_meta = get_json("https://api.polyhaven.com/files/painted_plaster_wall")
+          dl(pick_map(wall_meta, ["nor_gl", "Normal"]), "tex/wall_nor.jpg")
+          PH_EOF
+          python3 fetch_polyhaven.py
+          ls -lh tex/
+
+      - name: Install Playwright Chromium & FFmpeg
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+
+      - name: Write 10-Stage Multi-Toy Photorealistic Three.js WebGL2 Renderer
+        run: |
+          cat << 'HTML_EOF' > scene.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <style>html, body { margin: 0; padding: 0; overflow: hidden; background: #000; } canvas { display: block; }</style>
+            <script type="importmap">
+            {
+              "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+              }
+            }
+            </script>
+          </head>
+          <body>
+          <script type="module">
+          import * as THREE from 'three';
+          import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+          const params = new URLSearchParams(location.search);
+          const W = parseInt(params.get('w') || '2160', 10);
+          const H = parseInt(params.get('h') || '3840', 10);
+
+          const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+          renderer.setSize(W, H, false);
+          renderer.setPixelRatio(1);
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.03;
+          renderer.shadowMap.enabled = true;
+          renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+          document.body.appendChild(renderer.domElement);
+
+          const scene = new THREE.Scene();
+          scene.background = new THREE.Color(0xf0ebe2);
+          const camera = new THREE.PerspectiveCamera(42, W / H, 0.02, 25);
+
+          const rgbe = new RGBELoader();
+          const hdrTex = await rgbe.loadAsync('/tex/room.hdr');
+          hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+          scene.environment = hdrTex;
+          scene.environmentIntensity = 1.20;
+
+          const texLoader = new THREE.TextureLoader();
+          async function loadRep(path, rx, ry, isSRGB = false) {
+            try {
+              const t = await texLoader.loadAsync(path);
+              t.wrapS = t.wrapT = THREE.RepeatWrapping;
+              t.repeat.set(rx, ry);
+              if (isSRGB) t.colorSpace = THREE.SRGBColorSpace;
+              return t;
+            } catch { return null; }
+          }
+
+          // Natural sunlit room window key + soft interior bounce
+          const keyLight = new THREE.DirectionalLight(0xfff4e4, 2.35);
+          keyLight.position.set(1.8, 3.2, 2.4);
+          keyLight.castShadow = true;
+          keyLight.shadow.mapSize.set(4096, 4096);
+          keyLight.shadow.camera.near = 0.2;
+          keyLight.shadow.camera.far = 9.0;
+          const d = 1.95;
+          keyLight.shadow.camera.left = -d; keyLight.shadow.camera.right = d;
+          keyLight.shadow.camera.top = d; keyLight.shadow.camera.bottom = -d;
+          keyLight.shadow.bias = -0.00035;
+          keyLight.shadow.normalBias = 0.004;
+          scene.add(keyLight);
+
+          const fillLight = new THREE.DirectionalLight(0xdcebff, 0.65);
+          fillLight.position.set(-2.0, 2.1, 1.8);
+          scene.add(fillLight);
+          scene.add(new THREE.HemisphereLight(0xfbf7f0, 0x7c5c3e, 0.54));
+
+          const [woodDiff, woodNor, woodRough, wallNor] = await Promise.all([
+            loadRep('/tex/wood_diff.jpg', 4.0, 4.0, true),
+            loadRep('/tex/wood_nor.jpg', 4.0, 4.0),
+            loadRep('/tex/wood_rough.jpg', 4.0, 4.0),
+            loadRep('/tex/wall_nor.jpg', 5, 3.5)
+          ]);
+
+          // Real Oak Hardwood Floor
+          const floor = new THREE.Mesh(
+            new THREE.PlaneGeometry(10, 10),
+            new THREE.MeshStandardMaterial({ map: woodDiff, normalMap: woodNor, normalScale: new THREE.Vector2(0.8, 0.8), roughnessMap: woodRough, roughness: 0.42, metalness: 0.02 })
+          );
+          floor.rotation.x = -Math.PI / 2;
+          floor.receiveShadow = true;
+          scene.add(floor);
+
+          // Real Painted Drywall Room + Baseboard Trim + Electrical Outlet
+          const wallMat = new THREE.MeshStandardMaterial({ color: 0xf4f0e8, normalMap: wallNor, normalScale: new THREE.Vector2(0.24, 0.24), roughness: 0.88 });
+          const backWall = new THREE.Mesh(new THREE.PlaneGeometry(10, 4.5), wallMat);
+          backWall.position.set(0, 2.25, 0); backWall.receiveShadow = true; scene.add(backWall);
+
+          const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(6, 4.5), wallMat);
+          leftWall.rotation.y = Math.PI / 2; leftWall.position.set(-1.55, 2.25, 3); leftWall.receiveShadow = true; scene.add(leftWall);
+
+          const trimMat = new THREE.MeshStandardMaterial({ color: 0xfbf9f6, roughness: 0.34 });
+          const baseboard = new THREE.Mesh(new THREE.BoxGeometry(10, 0.135, 0.02), trimMat);
+          baseboard.position.set(0, 0.0675, 0.01); baseboard.receiveShadow = true; scene.add(baseboard);
+
+          // Wall electrical outlet prop for real-room authenticity
+          const outlet = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.115, 0.008), trimMat);
+          outlet.position.set(-0.42, 0.34, 0.004); scene.add(outlet);
+
+          // Distinct Real-World Toy Materials!
+          function makePLABump() {
+            const c = document.createElement('canvas'); c.width = 256; c.height = 256;
+            const ctx = c.getContext('2d');
+            for (let y = 0; y < 256; y++) {
+              const v = 128 + Math.sin(y * 1.45) * 18 + (Math.random() - 0.5) * 10;
+              ctx.fillStyle = `rgb(${v},${v},${v})`; ctx.fillRect(0, y, 256, 1);
+            }
+            const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(12, 12);
+            return t;
+          }
+          const plaMat = new THREE.MeshStandardMaterial({ color: 0x877364, bumpMap: makePLABump(), bumpScale: 0.0009, roughness: 0.68, metalness: 0.04 });
+          const birchMat = new THREE.MeshStandardMaterial({ color: 0xd9b382, normalMap: woodNor, normalScale: new THREE.Vector2(0.35, 0.35), roughness: 0.52 });
+          const walnutMat = new THREE.MeshStandardMaterial({ color: 0x6b4428, normalMap: woodNor, normalScale: new THREE.Vector2(0.45, 0.45), roughness: 0.46 });
+          const chromeMat = new THREE.MeshStandardMaterial({ color: 0xe6eaef, metalness: 0.94, roughness: 0.10 });
+          const brassMat = new THREE.MeshStandardMaterial({ color: 0xd4a64a, metalness: 0.88, roughness: 0.22 });
+          const graviWhiteMat = new THREE.MeshStandardMaterial({ color: 0xf0f2f4, roughness: 0.32 });
+          const graviLimeMat = new THREE.MeshStandardMaterial({ color: 0x65a30d, roughness: 0.35 });
+          const bronzeMat = new THREE.MeshStandardMaterial({ color: 0xb68d4c, bumpMap: makePLABump(), bumpScale: 0.0008, roughness: 0.45, metalness: 0.35 });
+          const pvcMat = new THREE.MeshStandardMaterial({ color: 0xf2f0ec, roughness: 0.38 });
+          const blackMat = new THREE.MeshStandardMaterial({ color: 0x1e2024, roughness: 0.48 });
+          const acrylicMat = new THREE.MeshPhysicalMaterial({ color: 0xf4fbff, transmission: 0.84, opacity: 1, transparent: true, roughness: 0.07, ior: 1.48, thickness: 0.02, side: THREE.DoubleSide });
+
+          const sim = await (await fetch('/race_sim.json')).json();
+
+          function addLeg(x, yTop, z) {
+            const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.010, 0.010, yTop, 14), pvcMat);
+            leg.position.set(x, yTop / 2, z); leg.castShadow = true; leg.receiveShadow = true;
+            scene.add(leg);
+          }
+
+          function addTrackSegment(x0, y0, x1, y1, z, width, mat) {
+            const len = Math.hypot(x1 - x0, y1 - y0);
+            const ang = Math.atan2(y1 - y0, x1 - x0);
+            const g = new THREE.Group();
+            g.position.set((x0 + x1) / 2, (y0 + y1) / 2, z);
+            g.rotation.z = ang;
+            const bed = new THREE.Mesh(new THREE.BoxGeometry(len, 0.016, width + 0.016), mat);
+            bed.position.y = -0.008; bed.castShadow = true; bed.receiveShadow = true; g.add(bed);
+            for (const s of [-1, 1]) {
+              const rail = new THREE.Mesh(new THREE.BoxGeometry(len, 0.026, 0.008), mat);
+              rail.position.set(0, 0.011, s * (width / 2 + 0.004));
+              rail.castShadow = true; rail.receiveShadow = true; g.add(rail);
+            }
+            scene.add(g);
+          }
+
+          // STAGE 1 & 2: Matte PLA Start Gate + Hape Quadrilla Birch Wooden Xylophone Stairs
+          addTrackSegment(-1.14, 1.73, -0.90, 1.66, 0.24, 0.16, plaMat);
+          addTrackSegment(-0.90, 1.66, -0.25, 1.48, 0.24, 0.16, birchMat);
+          addLeg(-1.10, 1.72, 0.20); addLeg(-0.30, 1.48, 0.20);
+
+          // Big Red START Button + Lifting Gate Bar
+          const btnBase = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.022, 0.13), plaMat);
+          btnBase.position.set(-1.10, 1.69, 0.40); btnBase.castShadow = true; scene.add(btnBase);
+          function makeStartTex() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#b91c1c'; ctx.fillRect(0, 0, 512, 512);
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 118px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText('START', 256, 256);
+            const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+          }
+          const startBtn = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.056, 0.025, 32), new THREE.MeshPhysicalMaterial({ map: makeStartTex(), roughness: 0.22, clearcoat: 0.85 }));
+          startBtn.position.set(-1.10, 1.714, 0.40); startBtn.castShadow = true; scene.add(startBtn);
+
+          const gateBar = new THREE.Mesh(new THREE.BoxGeometry(0.009, 0.024, 0.175), plaMat);
+          gateBar.position.set(-1.07, 1.722, 0.24); gateBar.castShadow = true; scene.add(gateBar);
+
+          // Colorful Anodized Xylophone Bars on Stage 2
+          const xyloColors = [0xdc2626, 0xea580c, 0xd97706, 0x16a34a, 0x0284c7, 0x2563eb, 0x7c3aed, 0xdb2777];
+          for (const bar of sim.xyloBars) {
+            const by = 1.72 - ((bar.x + 1.10) / 0.85) * 0.24;
+            const bm = new THREE.Mesh(
+              new THREE.BoxGeometry(0.024, 0.008, 0.145),
+              new THREE.MeshStandardMaterial({ color: xyloColors[bar.noteIdx % 8], metalness: 0.55, roughness: 0.25 })
+            );
+            bm.position.set(bar.x, by + 0.002, 0.24); bm.castShadow = true; scene.add(bm);
+          }
+
+          // STAGE 3: Weighted Wooden Seesaw Flip-Flop Diverter + Split Fast/Slow Lanes
+          addTrackSegment(-0.25, 1.48, 0.35, 1.24, 0.24, 0.17, birchMat);
+          const centerDivider = new THREE.Mesh(new THREE.BoxGeometry(0.50, 0.022, 0.008), walnutMat);
+          centerDivider.position.set(0.08, 1.36, 0.24); centerDivider.rotation.z = Math.atan2(-0.24, 0.60);
+          centerDivider.castShadow = true; scene.add(centerDivider);
+
+          const seesawPivot = new THREE.Group();
+          seesawPivot.position.set(-0.22, 1.48, 0.24);
+          const seesawBlade = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.026, 0.012), walnutMat);
+          seesawBlade.castShadow = true; seesawPivot.add(seesawBlade);
+          scene.add(seesawPivot);
+
+          // STAGE 4: SpaceRail Twin Chrome Steel Wire Loop-de-Loop Coaster
+          const loopCurvePts = [];
+          for (let k = 0; k <= 64; k++) {
+            const u = k / 64;
+            let x, y, z;
+            if (u < 0.32) {
+              const a = u / 0.32; x = 0.35 + a * 0.27; y = 1.24 - a * 0.34; z = 0.24 + a * 0.08;
+            } else if (u < 0.72) {
+              const a = (u - 0.32) / 0.40; const th = -Math.PI/2 + a * Math.PI * 2;
+              x = 0.62 + Math.cos(th) * 0.15; y = 1.05 + Math.sin(th) * 0.15 - 0.012; z = 0.32 + a * 0.055;
+            } else {
+              const a = (u - 0.72) / 0.28; x = 0.62 + a * 0.30; y = 0.90 - a * 0.18; z = 0.375 + a * 0.045;
+            }
+            loopCurvePts.push(new THREE.Vector3(x, y, z));
+          }
+          for (const zOff of [-0.009, 0.009]) {
+            const pts = loopCurvePts.map(p => new THREE.Vector3(p.x, p.y, p.z + zOff));
+            const curve = new THREE.CatmullRomCurve3(pts);
+            const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 120, 0.0026, 10, false), chromeMat);
+            tube.castShadow = true; scene.add(tube);
+          }
+          addLeg(0.62, 0.90, 0.34); addLeg(0.92, 0.72, 0.42);
+
+          // STAGE 5: Oak Floor Launch Wedge + Taut Red-and-Black Rubber Trampoline Pad
+          const wedge = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.065, 0.14), birchMat);
+          wedge.position.set(0.48, 0.025, 0.56); wedge.rotation.z = -0.52;
+          wedge.castShadow = true; wedge.receiveShadow = true; scene.add(wedge);
+
+          const trampRing = new THREE.Mesh(new THREE.TorusGeometry(0.068, 0.010, 14, 32), blackMat);
+          trampRing.rotation.x = Math.PI / 2; trampRing.position.set(0.31, 0.075, 0.56); trampRing.castShadow = true; scene.add(trampRing);
+          const trampPad = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.064, 0.008, 32), new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.75 }));
+          trampPad.position.set(0.31, 0.075, 0.56); trampPad.receiveShadow = true; scene.add(trampPad);
+          for (let a = 0; a < 4; a++) {
+            const ang = a * Math.PI / 2 + 0.4;
+            const tl = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.075, 10), blackMat);
+            tl.position.set(0.31 + Math.cos(ang)*0.062, 0.0375, 0.56 + Math.sin(ang)*0.062); scene.add(tl);
+          }
+
+          // STAGE 6: Motorized 3D-Printed Archimedes Screw Lift (X=0.10, Y:0.14->1.14, Z=0.56)
+          const screwGroup = new THREE.Group();
+          screwGroup.position.set(0.10, 0.14, 0.56);
+          const screwShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 1.02, 16), bronzeMat);
+          screwShaft.position.y = 0.51; screwShaft.castShadow = true; screwGroup.add(screwShaft);
+          const helixPts = [];
+          for (let k = 0; k <= 140; k++) {
+            const h = (k / 140) * 1.0;
+            const th = h * 28.0;
+            helixPts.push(new THREE.Vector3(Math.cos(th)*0.025, h, Math.sin(th)*0.025));
+          }
+          const helixMesh = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(helixPts), 160, 0.006, 8, false), bronzeMat);
+          helixMesh.castShadow = true; screwGroup.add(helixMesh);
+          scene.add(screwGroup);
+
+          const screwCage = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 1.02, 24, 1, true), acrylicMat);
+          screwCage.position.set(0.10, 0.65, 0.56); scene.add(screwCage);
+          const screwBase = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.072, 0.14, 24), blackMat);
+          screwBase.position.set(0.10, 0.07, 0.56); screwBase.castShadow = true; scene.add(screwBase);
+
+          // STAGE 7: GraviTrax White/Lime Hexagonal Track + Magnetic Gauss Cannon (+0.10 -> -0.70, Z=0.56)
+          addTrackSegment(-0.70, 0.86, 0.10, 1.12, 0.56, 0.12, graviWhiteMat);
+          for (let hx = 0.04; hx >= -0.66; hx -= 0.14) {
+            const hy = 1.12 - ((0.10 - hx) / 0.80) * 0.26;
+            const hex = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.018, 6), graviWhiteMat);
+            hex.position.set(hx, hy - 0.012, 0.56); hex.castShadow = true; hex.receiveShadow = true; scene.add(hex);
+          }
+          // GraviTrax Magnetic Gauss Cannon housing at X=-0.25
+          const gaussArch = new THREE.Mesh(new THREE.TorusGeometry(0.036, 0.012, 12, 24, Math.PI), graviLimeMat);
+          gaussArch.position.set(-0.25, 1.01, 0.56); gaussArch.castShadow = true; scene.add(gaussArch);
+          addLeg(-0.68, 0.86, 0.52);
+
+          // STAGE 8: Clear Acrylic Twin Vortex Funnel (X=-0.80, Y=0.72, Z=0.56)
+          const funnelRim = new THREE.Mesh(new THREE.CylinderGeometry(0.130, 0.130, 0.038, 48, 1, true), acrylicMat);
+          funnelRim.position.set(-0.80, 0.76, 0.56); scene.add(funnelRim);
+          const funnelCone = new THREE.Mesh(new THREE.ConeGeometry(0.130, 0.12, 48, 1, true), acrylicMat);
+          funnelCone.rotation.x = Math.PI; funnelCone.position.set(-0.80, 0.68, 0.56); scene.add(funnelCone);
+          addLeg(-0.80, 0.62, 0.45);
+
+          // STAGE 9 & 10: Walnut Pachinko Board + Brass Pins + Motorized 4-Blade Paddle + Etched Finish Chute
+          addTrackSegment(-0.74, 0.525, 0.34, 0.248, 0.72, 0.17, walnutMat);
+          addTrackSegment(0.34, 0.248, 0.78, 0.135, 0.72, 0.15, plaMat);
+          addLeg(-0.68, 0.51, 0.72); addLeg(0.34, 0.24, 0.72);
+
+          const pinGeo = new THREE.CylinderGeometry(0.0045, 0.0048, 0.024, 14);
+          for (const p of sim.pegsStage9) {
+            const py = 0.52 - ((p.x + 0.72) / 1.48) * 0.38;
+            const pm = new THREE.Mesh(pinGeo, brassMat);
+            pm.position.set(p.x, py + 0.011, p.z); pm.castShadow = true; scene.add(pm);
+          }
+
+          const paddleGroup = new THREE.Group();
+          paddleGroup.position.set(-0.18, 0.52 - ((-0.18 + 0.72)/1.48)*0.38 + 0.042, 0.72);
+          for (let b = 0; b < 4; b++) {
+            const bl = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.072, 0.13), birchMat);
+            bl.rotation.z = b * Math.PI / 2; bl.castShadow = true; paddleGroup.add(bl);
+          }
+          scene.add(paddleGroup);
+
+          // Etched FINISH + 1 2 3 4 + SUBSCRIBE plaque
+          function makeFinishTex() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#877364'; ctx.fillRect(0, 0, 512, 512);
+            ctx.fillStyle = '#f2ede6'; ctx.font = 'bold 46px sans-serif'; ctx.textAlign = 'center';
+            ctx.fillText('FINISH', 256, 86);
+            ctx.fillStyle = '#991b1b'; ctx.fillRect(112, 392, 288, 68);
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 34px sans-serif';
+            ctx.fillText('▶ SUBSCRIBE', 256, 437);
+            const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+          }
+          const finishPlate = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.15), new THREE.MeshStandardMaterial({ map: makeFinishTex(), roughness: 0.68 }));
+          finishPlate.rotation.x = -Math.PI / 2; finishPlate.rotation.z = -Math.PI / 2;
+          finishPlate.position.set(0.64, 0.165, 0.72); finishPlate.receiveShadow = true; scene.add(finishPlate);
+
+          // 4 Photorealistic Pearl & Metallic Clearcoat Marbles + Soft Contact Shadows
+          const marbleSpecs = [
+            { color: 0xeeb4c2, metalness: 0.62, roughness: 0.10 }, // Pearl Pink
+            { color: 0x225a34, metalness: 0.78, roughness: 0.08 }, // Metallic Green
+            { color: 0xc2183a, metalness: 0.78, roughness: 0.08 }, // Metallic Red
+            { color: 0x1055c9, metalness: 0.80, roughness: 0.08 }, // Metallic Blue
+          ];
+          function makeContactShadowTex() {
+            const c = document.createElement('canvas'); c.width = 128; c.height = 128;
+            const ctx = c.getContext('2d');
+            const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 60);
+            g.addColorStop(0.0, 'rgba(18,12,8,0.68)'); g.addColorStop(0.55, 'rgba(18,12,8,0.22)'); g.addColorStop(1.0, 'rgba(18,12,8,0.0)');
+            ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
+            return new THREE.CanvasTexture(c);
+          }
+          const contactTex = makeContactShadowTex();
+          const marbleMeshes = [], shadowDiscs = [];
+          const sphereGeo = new THREE.SphereGeometry(sim.radius, 48, 36);
+          const discGeo = new THREE.PlaneGeometry(sim.radius * 2.8, sim.radius * 2.8);
+
+          for (const sp of marbleSpecs) {
+            const m = new THREE.Mesh(sphereGeo, new THREE.MeshPhysicalMaterial({
+              color: sp.color, metalness: sp.metalness, roughness: sp.roughness,
+              clearcoat: 1.0, clearcoatRoughness: 0.035, envMapIntensity: 1.95
+            }));
+            m.castShadow = true; scene.add(m); marbleMeshes.push(m);
+            const sd = new THREE.Mesh(discGeo, new THREE.MeshBasicMaterial({ map: contactTex, transparent: true, depthWrite: false }));
+            sd.rotation.x = -Math.PI / 2; scene.add(sd); shadowDiscs.push(sd);
+          }
+
+          window.__renderFrame = function(idx) {
+            const fr = sim.frames[idx];
+            for (let i = 0; i < 4; i++) {
+              const [x, y, z, rx, rz] = fr.marbles[i];
+              marbleMeshes[i].position.set(x, y, z);
+              marbleMeshes[i].rotation.set(rx, 0, rz);
+              shadowDiscs[i].position.set(x, Math.max(0.001, y - sim.radius + 0.0012), z);
+            }
+            gateBar.position.y = 1.722 + fr.gateOpen * 0.045;
+            startBtn.position.y = 1.714 - fr.btnPress * 0.010;
+            seesawPivot.rotation.y = fr.seesawAngle;
+            screwGroup.rotation.y = fr.screwAngle;
+            paddleGroup.rotation.z = fr.paddleAngle;
+            camera.position.set(fr.cam[0], fr.cam[1], fr.cam[2]);
+            camera.lookAt(fr.tgt[0], fr.tgt[1], fr.tgt[2]);
+            renderer.render(scene, camera);
+            return renderer.domElement.toDataURL('image/jpeg', 0.94);
+          };
+
+          window.__ready = true;
+          </script>
+          </body>
+          </html>
+          HTML_EOF
+
+          cat << 'WRK_EOF' > render_worker.mjs
+          import fs from 'fs';
+          import path from 'path';
+          import http from 'http';
+          import { spawnSync } from 'child_process';
+          import { chromium } from 'playwright';
+
+          const WID = parseInt(process.env.WORKER_ID, 10);
+          const TOTAL = parseInt(process.env.TOTAL_WORKERS, 10);
+          const PREVIEW = process.env.PREVIEW_ONLY === 'true';
+          const W = 2160, H = 3840;
+
+          const sim = JSON.parse(fs.readFileSync('race_sim.json', 'utf8'));
+          const N = sim.frames.length;
+
+          const server = http.createServer((req, res) => {
+            const u = req.url.split('?')[0];
+            const fp = path.join(process.cwd(), u === '/' ? 'scene.html' : u);
+            if (!fs.existsSync(fp)) { res.writeHead(404); res.end(); return; }
+            const ext = path.extname(fp);
+            const mime = { '.html': 'text/html', '.json': 'application/json', '.jpg': 'image/jpeg', '.hdr': 'application/octet-stream' }[ext] || 'application/octet-stream';
+            res.writeHead(200, { 'Content-Type': mime });
+            fs.createReadStream(fp).pipe(res);
+          });
+          await new Promise(r => server.listen(0, '127.0.0.1', r));
+          const port = server.address().port;
+
+          let frameIndices = [];
+          if (PREVIEW) {
+            // 20 evenly spaced frames across all 10 stages (1 per worker!)
+            const idx = Math.min(N - 1, Math.round((WID / 19) * (N - 1)));
+            frameIndices = [idx];
+          } else {
+            const per = Math.ceil(N / TOTAL);
+            const s = WID * per;
+            const e = Math.min(N, s + per);
+            for (let i = s; i < e; i++) frameIndices.push(i);
+          }
+
+          const browser = await chromium.launch({
+            headless: true,
+            args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+          });
+          const page = await browser.newPage({ viewport: { width: W, height: H } });
+          await page.goto(`http://127.0.0.1:${port}/scene.html?w=${W}&h=${H}`, { waitUntil: 'networkidle' });
+          await page.waitForFunction(() => window.__ready === true, null, { timeout: 120000 });
+
+          fs.mkdirSync('out/frames', { recursive: true });
+          for (let k = 0; k < frameIndices.length; k++) {
+            const fi = frameIndices[k];
+            const dataUrl = await page.evaluate(i => window.__renderFrame(i), fi);
+            const buf = Buffer.from(dataUrl.split(',')[1], 'base64');
+            const outName = PREVIEW
+              ? `out/frames/frame_${String(WID).padStart(2, '0')}.jpg`
+              : `out/frames/f_${String(k).padStart(5, '0')}.jpg`;
+            fs.writeFileSync(outName, buf);
+            if (k % 30 === 0) console.log(`W${WID}: ${k + 1}/${frameIndices.length} (sim frame ${fi})`);
+          }
+
+          await browser.close();
+          server.close();
+
+          if (!PREVIEW) {
+            const chunkName = `out/chunk_${String(WID).padStart(2, '0')}.mp4`;
+            const r = spawnSync('ffmpeg', [
+              '-y', '-framerate', '60', '-i', 'out/frames/f_%05d.jpg',
+              '-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p',
+              chunkName
+            ], { stdio: 'inherit' });
+            if (r.status !== 0) process.exit(r.status);
+            fs.rmSync('out/frames', { recursive: true, force: true });
+          }
+          WRK_EOF
+
+      - name: Render Assigned 4K Frames
+        env:
+          WORKER_ID: ${{ matrix.worker }}
+          TOTAL_WORKERS: "20"
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+        run: node render_worker.mjs
+
+      - name: Upload Worker Output
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble10-4k-w-${{ matrix.worker }}
+          path: |
+            out/chunk_*.mp4
+            out/frames/*.jpg
+          if-no-files-found: ignore
+          retention-days: 3
+
+  assemble:
+    name: 3. Assemble 10-Stage 90s 4K Marble Race (Contact Sheet or Full 60fps MP4)
+    needs: [simulate, render]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install FFmpeg & Fonts
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Download Physics Audio
+        uses: actions/download-artifact@v4
+        with:
+          name: race10-sim-data
+          path: .
+
+      - name: Download All 20 Worker Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: marble10-4k-w-*
+          path: downloaded
+          merge-multiple: true
+
+      - name: Build 20-Frame 4K Preview Contact Sheet (if preview_only == true)
+        if: ${{ inputs.preview_only == true }}
+        run: |
+          mkdir -p all_frames
+          find downloaded -type f -name "frame_*.jpg" -exec cp {} all_frames/ \;
+          ls -1 all_frames/frame_*.jpg | sort | sed "s/^/file '/;s/$/'/" > preview_concat.txt
+          cat preview_concat.txt
+          ffmpeg -y -f concat -safe 0 -i preview_concat.txt \
+            -vf "scale=540:960,tile=5x4" -frames:v 1 preview_10stage_4k_contact_sheet.png
+          ls -lh preview_10stage_4k_contact_sheet.png
+
+      - name: Assemble Full 90s 4K 60fps Marble Race + Real Multi-Material ASMR Audio + Size-Only Compression
+        if: ${{ inputs.preview_only == false }}
+        env:
+          CODEC: ${{ inputs.compression_codec }}
+        run: |
+          find downloaded -type f -name "chunk_*.mp4" | sort | sed "s/^/file '/;s/$/'/" > concat.txt
+          cat concat.txt
+
+          DRAW="drawbox=x=(w-980)/2:y=520:w=980:h=168:color=0x166534@0.94:t=fill:enable='between(t,0,4.2)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='Choose a marble':fontcolor=white:fontsize=82:x=(w-text_w)/2:y=566:enable='between(t,0,4.2)'"
+          VF="scale=2160:3840,setsar=1,fps=60,${DRAW},format=yuv420p"
+
+          if [ "$CODEC" = "h265" ]; then
+            ffmpeg -y -f concat -safe 0 -i concat.txt -i audio_asmr.wav \
+              -vf "$VF" -map 0:v:0 -map 1:a:0 \
+              -c:v libx265 -preset slow -crf 21 -tag:v hvc1 -pix_fmt yuv420p \
+              -x265-params "aq-mode=3:psy-rd=2.0:deblock=-1,-1" \
+              -c:a aac -b:a 192k -ar 44100 -ac 2 \
+              -shortest -movflags +faststart marble_race_10stage_90s_4K_60fps.mp4
+          else
+            ffmpeg -y -f concat -safe 0 -i concat.txt -i audio_asmr.wav \
+              -vf "$VF" -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset slow -crf 21 -profile:v high -level 5.2 -pix_fmt yuv420p \
+              -c:a aac -b:a 192k -ar 44100 -ac 2 \
+              -shortest -movflags +faststart marble_race_10stage_90s_4K_60fps.mp4
+          fi
+          ls -lh marble_race_10stage_90s_4K_60fps.mp4
+
+      - name: Upload Final 10-Stage 4K Deliverable
+        uses: actions/upload-artifact@v4
+        with:
+          name: marble-race-10stage-90s-4K
+          path: |
+            preview_10stage_4k_contact_sheet.png
+            marble_race_10stage_90s_4K_60fps.mp4
+          if-no-files-found: error
+          retention-days: 7
